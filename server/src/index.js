@@ -2948,11 +2948,33 @@ async function maintenanceDue(env, ms) {
   } catch (e) { return true; }
 }
 
+/* ---------- كاش الحافة: endpoints عامة بتتقرا كتير (ثواني قليلة) ---------- */
+const EDGE_TTL = { '/api/novels': 60, '/api/site-covers': 120, '/api/trending': 120, '/api/authors': 120, '/api/reads': 60, '/api/tts/ready': 60, '/api/premium-info': 60, '/api/bcast': 30, '/api/news': 60, '/api/fans': 60 };
+
 /* ---------- الراوتر ---------- */
 export default {
   async fetch(request, env) {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
-    try { await ensureSchema(env); if (new URL(request.url).pathname.startsWith('/api/admin/tts')) env = await withKeys(env); return await route(request, env); }
+    const u0 = new URL(request.url);
+    const p0 = u0.pathname.replace(/\/+$/, '') || '/';
+    const ttl = request.method === 'GET' && !request.headers.get('Authorization') ? (EDGE_TTL[p0] || 0) : 0;
+    let ck = null, cache = null;
+    if (ttl && typeof caches !== 'undefined' && caches.default) {
+      cache = caches.default; ck = new Request(u0.toString(), { method: 'GET' });
+      try { const hit = await cache.match(ck); if (hit) return hit; } catch (e) {}
+    }
+    try { await ensureSchema(env); if (p0.startsWith('/api/admin/tts')) env = await withKeys(env);
+      const res = await route(request, env);
+      if (cache && res && res.status === 200) {
+        const h = new Headers(res.headers);
+        h.set('Cache-Control', 'public, max-age=' + ttl + ', s-maxage=' + ttl);
+        h.set('X-Edge-Cache', 'MISS');
+        const out = new Response(res.body, { status: 200, headers: h });
+        try { await cache.put(ck, out.clone()); } catch (e) {}
+        return out;
+      }
+      return res;
+    }
     catch (e) { return fail(e && e.message ? e.message : 'خطأ غير متوقع', e && e.status ? e.status : 400); }
   },
   // كل دقيقة: يكمّل تحويل الفصول في الطابور (بحد يومي)
