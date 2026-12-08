@@ -1,0 +1,23 @@
+name: swap-server-index
+on:
+  push:
+    paths:
+      - 'server/src/*-index.js'
+      - '.github/workflows/0-swap-server.yml'
+permissions:
+  contents: write
+jobs:
+  swap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: move build into place
+        run: |
+          set -e
+          shopt -s nullglob
+          for f in server/src/*-index.js; do mv -f "$f" server/src/index.js; done
+          git config user.name radpad-bot
+          git config user.email radpad-bot@users.noreply.github.com
+          git add -A
+          git commit -m "deploy server index" || true
+          git push
