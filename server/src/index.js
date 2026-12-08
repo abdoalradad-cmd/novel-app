@@ -3038,7 +3038,7 @@ async function route(request, env) {
     chs.forEach((c) => { (byNovel[c.novel_id] = byNovel[c.novel_id] || []).push({ title: c.title, locked: !!c.locked }); if (c.locked) chapLocked[c.novel_id] = true; });
     return json({ novels: results.map((r) => {
       const x = extraOf(r.l_extra);
-      return { id: r.id, title: r.l_title, subtitle: x.subtitle, author: r.l_author || r.owner, genre: r.l_genre, tags: parseTags(r.l_tags),
+      return { id: r.id, siteId: x.siteId || '', title: r.l_title, subtitle: x.subtitle, author: r.l_author || r.owner, genre: r.l_genre, tags: parseTags(r.l_tags),
         synopsis: r.l_synopsis, cover: r.l_cover, novelStatus: x.novelStatus, promoUrl: x.promoUrl, pdfUrl: x.pdfUrl, grad: x.grad, icon: x.icon, allowSharing: x.allowSharing, paper: !!x.paper, price: x.price, oldPrice: x.oldPrice, locked: !!(x.lockAll && x.password), pdfLocked: !!(x.password && x.lockPdf && (x.lockAll || chapLocked[r.id])),
         publishedAt: r.published_at, owner: r.owner, uid: r.user_id, chapters: (byNovel[r.id] || []).map((c, i) => (x.rel[i] ? { ...c, release: x.rel[i] } : c)) };
     }) }, 200, { 'Cache-Control': 'public, max-age=60' });
