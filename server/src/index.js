@@ -3191,6 +3191,10 @@ async function route(request, env) {
     return json({ author: { id: a.id, name: a.name, bio: a.bio, links: linksOf(a.links), avatar: a.avatar, isAdmin: isAdm, joinedAt: a.created_at, points: a.points || 0, followers, following, self: !!(me && me.id === aid),
       novels: results.map((r) => { const x = extraOf(r.l_extra); return { id: r.id, title: r.l_title, author: r.l_author || a.name, genre: r.l_genre, cover: r.l_cover, grad: x.grad, icon: x.icon, locked: !!(x.lockAll && x.password), publishedAt: r.published_at }; }) } }, 200, { 'Cache-Control': 'private, no-store' });
   }
+  if (path === '/api/site' && m === 'GET') {
+    const st = (await getSetting(env, 'site_pub')) || {};
+    return json({ site: { appVersion: st.appVersion || '', appDownloadUrl: st.appDownloadUrl || '', updated: st.updated || 0 } }, 200, { 'Cache-Control': 'no-store' });
+  }
   if (path === '/api/premium-info' && m === 'GET') return json({ info: await getPremiumInfo(env) }, 200, { 'Cache-Control': 'public, max-age=30' });
 
   /* ----- المسابقات (عام) ----- */
@@ -3776,6 +3780,15 @@ async function route(request, env) {
   /* ----- الأدمن ----- */
   if (path.startsWith('/api/admin/')) {
     if (user.role !== 'admin') return fail('للأدمن فقط', 403);
+    if (path === '/api/admin/site' && m === 'GET') { const st = (await getSetting(env, 'site_pub')) || {}; return json({ site: st }); }
+    if (path === '/api/admin/site' && m === 'POST') {
+      const b = await body(request, 4000), cur = (await getSetting(env, 'site_pub')) || {};
+      const url = String(b.appDownloadUrl || '').trim().slice(0, 500), ver = String(b.appVersion || '').trim().slice(0, 20);
+      if (url && !/^https?:\/\//i.test(url)) return fail('الرابط لازم يبدأ بـ http أو https');
+      const next = { ...cur, appDownloadUrl: url, appVersion: ver, updated: Date.now() };
+      await setSetting(env, 'site_pub', next);
+      return json({ ok: true, site: next });
+    }
     if (path === '/api/admin/pending' && m === 'GET') {
       const { results } = await env.DB.prepare("SELECT n.*,u.name AS owner,u.email AS owner_email FROM novels n JOIN users u ON u.id=n.user_id WHERE n.status='pending' ORDER BY n.updated_at ASC").all();
       return json({ novels: results.map((r) => ({ ...myNovelRow(r), owner: r.owner, ownerEmail: r.owner_email })) });
