@@ -80,6 +80,16 @@ jobs:
         run: |
           printf '\n[triggers]\ncrons = ["* * * * *"]\n' >> wrangler.toml
 
+      - name: Pick uploaded server file (N-index.js becomes src/index.js)
+        working-directory: server
+        run: |
+          shopt -s nullglob
+          for f in src/[0-9]*-index.js src/*new-index*.js; do
+            mv -f "$f" src/index.js
+            echo "using uploaded file: $f"
+          done
+          ls -l src/index.js
+
       - name: Deploy worker
         working-directory: server
         run: npx --yes wrangler@4 deploy
