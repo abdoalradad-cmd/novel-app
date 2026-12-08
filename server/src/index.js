@@ -3446,7 +3446,9 @@ async function route(request, env) {
   }
   if ((g = /^\/api\/my\/novels\/(\d+)\/visibility$/.exec(path)) && m === 'PUT') {
     const b = await body(request);
-    const own = await env.DB.prepare('SELECT id FROM novels WHERE id=? AND user_id=?').bind(+g[1], user.id).first();
+    const own = user.role === 'admin'
+      ? await env.DB.prepare('SELECT id FROM novels WHERE id=?').bind(+g[1]).first()
+      : await env.DB.prepare('SELECT id FROM novels WHERE id=? AND user_id=?').bind(+g[1], user.id).first();
     if (!own) return fail('الرواية مش موجودة', 404);
     await env.DB.prepare('UPDATE novels SET hidden=? WHERE id=?').bind(b.hidden ? 1 : 0, +g[1]).run();
     return json({ ok: true, hidden: !!b.hidden });
