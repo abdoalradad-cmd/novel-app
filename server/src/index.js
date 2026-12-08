@@ -115,6 +115,9 @@ async function ensureSchema(env) {
     "CREATE TABLE IF NOT EXISTS cmt_log (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, nid TEXT NOT NULL, ch INTEGER NOT NULL, norm TEXT NOT NULL DEFAULT '', day TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL DEFAULT 0, elig INTEGER NOT NULL DEFAULT 0, awarded INTEGER NOT NULL DEFAULT 0)",
     'CREATE INDEX IF NOT EXISTS idx_cmt_uid ON cmt_log(uid, day)',
     'CREATE INDEX IF NOT EXISTS idx_cmt_nid ON cmt_log(nid)',
+    "CREATE TABLE IF NOT EXISTS pcomments (id INTEGER PRIMARY KEY AUTOINCREMENT, nid TEXT NOT NULL, ch INTEGER NOT NULL, para INTEGER NOT NULL, uid INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL DEFAULT '', avatar TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'c', text TEXT NOT NULL DEFAULT '', emoji TEXT NOT NULL DEFAULT '', reply_to INTEGER NOT NULL DEFAULT 0, fp TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'ok', ts INTEGER NOT NULL DEFAULT 0)",
+    'CREATE INDEX IF NOT EXISTS idx_pc_ch ON pcomments(nid, ch)',
+    'CREATE INDEX IF NOT EXISTS idx_pc_uid ON pcomments(uid, ts)',
     'CREATE INDEX IF NOT EXISTS idx_cmt_norm ON cmt_log(norm)',
     'CREATE INDEX IF NOT EXISTS idx_votes_nid ON pts_votes(nid)',
     'CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, author_id INTEGER NOT NULL, kind TEXT NOT NULL, novel_id INTEGER NOT NULL, title TEXT NOT NULL, ts INTEGER NOT NULL)',
@@ -3265,6 +3268,14 @@ async function route(request, env) {
     return fail('طلب غير صحيح', 400);
   }
 
+  /* ---------- تعليقات الفقرات: قراءة عامة ---------- */
+  if (path === '/api/pc' && m === 'GET') {
+    const nid = str(url.searchParams.get('nid'), 64), ch = Math.max(0, Math.min(9999, Math.floor(+url.searchParams.get('ch') || 0)));
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(nid)) return fail('رواية غير صحيحة');
+    const { results } = await env.DB.prepare("SELECT id,para,uid,name,avatar,kind,text,emoji,reply_to,ts FROM pcomments WHERE nid=? AND ch=? AND status='ok' ORDER BY id ASC LIMIT 500").bind(nid, ch).all();
+    return json({ items: results.map((r) => ({ id: r.id, para: r.para, uid: r.uid, name: r.name, avatar: r.avatar, kind: r.kind, text: r.text, emoji: r.emoji, replyTo: r.reply_to, ts: r.ts })) }, 200, { 'Cache-Control': 'no-store' });
+  }
+
   /* ----- كل ما بعد كده يحتاج تسجيل دخول ----- */
   const user = await authUser(env, request);
   if (!user) return fail(devMsgs.get(request) || 'سجّل الدخول الأول', 401);
@@ -3274,6 +3285,48 @@ async function route(request, env) {
     return json({ limit: user.role === 'admin' ? 0 : (isPremium(user) ? 3 : 1), devices: results.map((d) => ({ id: d.dev, seen: d.seen, created: d.created, current: d.dev === cur })) });
   }
   if (path === '/api/devices/remove' && m === 'POST') { const b = await body(request, 300), id = str(b.id, 64); await env.DB.prepare('DELETE FROM sessions WHERE uid=? AND dev=?').bind(user.id, id).run(); return json({ ok: true }); }
+
+  /* ---------- تعليقات الفقرات: كتابة / رد / إيموجي / حذف ---------- */
+  if (path === '/api/pc' && m === 'POST') {
+    const b = await body(request, 4000);
+    const nid = str(b.nid, 64), ch = Math.max(0, Math.min(9999, Math.floor(+b.ch || 0))), para = Math.max(0, Math.min(6000, Math.floor(+b.para || 0)));
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(nid)) return fail('رواية غير صحيحة');
+    const text = str(b.text, 600).trim();
+    if (text.length < 1) return fail('اكتب تعليق');
+    if (text.length > 600) return fail('التعليق طويل — 600 حرف كفاية');
+    const isAdm = user.role === 'admin';
+    if (!isAdm) {
+      const dn = await env.DB.prepare("SELECT COUNT(*) AS n FROM pcomments WHERE uid=? AND kind='c' AND ts>?").bind(user.id, Date.now() - 86400000).first();
+      if ((dn && dn.n) >= 80) return fail('خلّصت تعليقاتك النهارده، ارجع بكرة', 429);
+    }
+    let replyTo = Math.max(0, Math.floor(+b.replyTo || 0));
+    if (replyTo) {
+      const par = await env.DB.prepare("SELECT id,para FROM pcomments WHERE id=? AND nid=? AND ch=? AND kind='c' AND status='ok'").bind(replyTo, nid, ch).first();
+      if (!par) replyTo = 0; else if (par.para !== para) return fail('الرد لازم يكون على نفس الفقرة');
+    }
+    const r = await env.DB.prepare("INSERT INTO pcomments (nid,ch,para,uid,name,avatar,kind,text,emoji,reply_to,fp,status,ts) VALUES (?,?,?,?,?,?,'c',?,'',?,?,'ok',?)")
+      .bind(nid, ch, para, user.id, str(user.name, 40) || 'قارئ', str(user.avatar, 400), text, replyTo, str(b.fp, 40), Date.now()).run();
+    return json({ ok: true, id: r.meta.last_row_id });
+  }
+  if (path === '/api/pc/react' && m === 'POST') {
+    const b = await body(request, 1200), nid = str(b.nid, 64), emoji = str(b.emoji, 12);
+    const ch = Math.max(0, Math.min(9999, Math.floor(+b.ch || 0))), para = Math.max(0, Math.min(6000, Math.floor(+b.para || 0)));
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(nid)) return fail('رواية غير صحيحة');
+    if (!['like', 'love', 'laugh', 'wow', 'sad', 'fire'].includes(emoji)) return fail('إيموجي غير صحيح');
+    const ex = await env.DB.prepare("SELECT id FROM pcomments WHERE nid=? AND ch=? AND para=? AND uid=? AND kind='e' AND emoji=? AND status='ok'").bind(nid, ch, para, user.id, emoji).first();
+    if (ex) { await env.DB.prepare("UPDATE pcomments SET status='del' WHERE id=?").bind(ex.id).run(); return json({ ok: true, on: false }); }
+    await env.DB.prepare("INSERT INTO pcomments (nid,ch,para,uid,name,avatar,kind,text,emoji,reply_to,fp,status,ts) VALUES (?,?,?,?,?,?,'e','',?,0,'','ok',?)")
+      .bind(nid, ch, para, user.id, str(user.name, 40) || 'قارئ', str(user.avatar, 400), emoji, Date.now()).run();
+    return json({ ok: true, on: true });
+  }
+  if (path === '/api/pc/del' && m === 'POST') {
+    const b = await body(request, 500), id = Math.floor(+b.id || 0);
+    const row = await env.DB.prepare('SELECT uid FROM pcomments WHERE id=?').bind(id).first();
+    if (!row) return fail('مش موجود', 404);
+    if (row.uid !== user.id && user.role !== 'admin') return fail('مش تعليقك', 403);
+    await env.DB.prepare("UPDATE pcomments SET status='del' WHERE id=?").bind(id).run();
+    return json({ ok: true });
+  }
 
   if (path === '/api/contest/answer' && m === 'POST') {
     const b = await body(request, 6000), cur = weekStart(), row = await env.DB.prepare('SELECT * FROM contest_weeks WHERE week=?').bind(cur).first();
