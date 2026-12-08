@@ -133,6 +133,9 @@ async function ensureSchema(env) {
     'CREATE TABLE IF NOT EXISTS dev_accts (dev TEXT NOT NULL, uid INTEGER NOT NULL, ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (dev, uid))',
     'CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, kind TEXT NOT NULL, novel_ref TEXT NOT NULL, who TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL, ts INTEGER NOT NULL)',
     'CREATE INDEX IF NOT EXISTS idx_notes_uid ON notes(uid, ts)',
+    'CREATE INDEX IF NOT EXISTS idx_notes_ts ON notes(ts)',
+    'CREATE INDEX IF NOT EXISTS idx_novels_live ON novels(is_live, hidden, published_at)',
+    'CREATE INDEX IF NOT EXISTS idx_sessions_seen ON sessions(seen)',
     'CREATE TABLE IF NOT EXISTS payments (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, plan_id TEXT NOT NULL, plan_name TEXT NOT NULL, months INTEGER NOT NULL, amount TEXT NOT NULL, method TEXT NOT NULL, sender TEXT NOT NULL, proof TEXT NOT NULL, note TEXT NOT NULL DEFAULT \'\', status TEXT NOT NULL DEFAULT \'pending\', reason TEXT NOT NULL DEFAULT \'\', created_at INTEGER NOT NULL, decided_at INTEGER NOT NULL DEFAULT 0)',
     'CREATE INDEX IF NOT EXISTS idx_pay_user ON payments(user_id, created_at)',
     'CREATE INDEX IF NOT EXISTS idx_pay_status ON payments(status, created_at)',
@@ -289,8 +292,16 @@ function liveNovelRow(r) {
 }
 
 /* ---------- إعدادات Premium (واتساب + الأسعار) ---------- */
-async function getSetting(env, k) { const r = await env.DB.prepare('SELECT v FROM settings WHERE k=?').bind(k).first(); return r ? parseJson(r.v) : {}; }
-const setSetting = (env, k, v) => env.DB.prepare('INSERT INTO settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind(k, JSON.stringify(v)).run();
+const _sc = new Map(); // كاش قصير لقراءات الإعدادات (توفير آلاف الاستعلامات)
+async function getSetting(env, k) {
+  const c = _sc.get(k); if (c && Date.now() - c.t < 5000) return c.raw ? parseJson(c.raw) : {};
+  const r = await env.DB.prepare('SELECT v FROM settings WHERE k=?').bind(k).first();
+  const raw = r ? r.v : '';
+  if (_sc.size > 200) _sc.clear();
+  _sc.set(k, { t: Date.now(), raw });
+  return raw ? parseJson(raw) : {};
+}
+const setSetting = (env, k, v) => { _sc.delete(k); return env.DB.prepare('INSERT INTO settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind(k, JSON.stringify(v)).run(); };
 const DEFAULT_PLANS = [{ id: 'm1', name: 'شهر', months: 1, price: '50', old: '', badge: '' }, { id: 'm6', name: '6 شهور', months: 6, price: '250', old: '300', badge: 'وفّر 17%' }, { id: 'y1', name: 'سنة', months: 12, price: '450', old: '600', badge: 'الأوفر' }];
 function cleanPlans(p) {
   const arr = Array.isArray(p) && p.length ? p : DEFAULT_PLANS, out = [];
@@ -2926,6 +2937,17 @@ async function sendPush(env, title, text, link, topic, ref) {
   if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error('رفض Firebase الإرسال: ' + ((j.error && j.error.message) || r.status)); }
 }
 
+/* بوابة صيانة: التنظيف وإعادة التوزيع مرة كل 10 دقايق بدل كل دقيقة (توفير قراءات) */
+async function maintenanceDue(env, ms) {
+  try {
+    const r = await env.DB.prepare('SELECT v FROM settings WHERE k=?').bind('mnt_t').first();
+    const t = r ? (+parseJson(r.v).t || 0) : 0;
+    if (t && Date.now() - t < ms) return false;
+    await setSetting(env, 'mnt_t', { t: Date.now() });
+    return true;
+  } catch (e) { return true; }
+}
+
 /* ---------- الراوتر ---------- */
 export default {
   async fetch(request, env) {
@@ -2935,7 +2957,22 @@ export default {
   },
   // كل دقيقة: يكمّل تحويل الفصول في الطابور (بحد يومي)
   async scheduled(event, env, ctx) {
-    ctx.waitUntil((async () => { try { await ensureSchema(env); env = await withKeys(env); try { await ptsTick(env); } catch (e) {} try { await alertsTick(env); } catch (e) {} try { await ttsNotifyTick(env); } catch (e) {} try { await engageTick(env); } catch (e) {} try { await releasesTick(env); } catch (e) {} try { await env.DB.prepare('DELETE FROM sessions WHERE seen<?').bind(Date.now() - 40 * 86400000).run(); } catch (e) {} try { await env.DB.prepare('DELETE FROM notes WHERE ts<?').bind(Date.now() - 30 * 86400000).run(); } catch (e) {} try { await env.DB.prepare('DELETE FROM visits WHERE day<?').bind(dayKey(Date.now() - 45 * 86400000)).run(); await env.DB.prepare('DELETE FROM presence WHERE seen<?').bind(Date.now() - 2 * 86400000).run(); } catch (e) {} if (await ttsMigrate(env)) { try { await ttsRebalance(env); } catch (e) {} await Promise.all(PROVS.map((p) => ttsStep(env, { prov: p }).catch(() => {}))); } } catch (e) {} })());
+    ctx.waitUntil((async () => { try {
+      await ensureSchema(env); env = await withKeys(env);
+      const due = await maintenanceDue(env, 600000);
+      try { await ptsTick(env); } catch (e) {}
+      try { await alertsTick(env); } catch (e) {}
+      try { await ttsNotifyTick(env); } catch (e) {}
+      try { await engageTick(env); } catch (e) {}
+      try { await releasesTick(env); } catch (e) {}
+      if (due) {
+        try { await env.DB.prepare('DELETE FROM sessions WHERE seen<?').bind(Date.now() - 40 * 86400000).run(); } catch (e) {}
+        try { await env.DB.prepare('DELETE FROM notes WHERE ts<?').bind(Date.now() - 30 * 86400000).run(); } catch (e) {}
+        try { await env.DB.prepare('DELETE FROM visits WHERE day<?').bind(dayKey(Date.now() - 45 * 86400000)).run(); await env.DB.prepare('DELETE FROM presence WHERE seen<?').bind(Date.now() - 2 * 86400000).run(); } catch (e) {}
+      }
+      if (due && await ttsMigrate(env)) { try { await ttsRebalance(env); } catch (e) {} }
+      await Promise.all(PROVS.map((p) => ttsStep(env, { prov: p }).catch(() => {})));
+    } catch (e) {} })());
   }
 };
 
