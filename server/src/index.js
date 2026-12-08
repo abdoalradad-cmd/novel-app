@@ -98,8 +98,10 @@ const userOut = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, 
 
 /* ---------- ترقية القاعدة تلقائيًا (للقواعد القديمة) ---------- */
 let migrated = false;
+const SCHEMA_V = 3;
 async function ensureSchema(env) {
   if (migrated) return;
+  try { const r = await env.DB.prepare("SELECT v FROM settings WHERE k='schema_v'").first(); if (r && r.v && JSON.parse(r.v).v === SCHEMA_V) { migrated = true; return; } } catch (e) {}
   const need = [['novels', 'd_extra'], ['novels', 'l_extra'], ['chapters', 'locked'], ['users', 'premium_until'], ['users', 'avatar'], ['users', 'bio'], ['users', 'links'], ['novels', 'hidden'], ['users', 'payout'], ['users', 'points'], ['users', 'last_ip'], ['users', 'last_seen'], ['users', 'wallet']];
   for (const [t, c] of need) {
     try { await env.DB.prepare(`SELECT ${c} FROM ${t} LIMIT 1`).first(); }
@@ -136,6 +138,7 @@ async function ensureSchema(env) {
     'CREATE INDEX IF NOT EXISTS idx_notes_ts ON notes(ts)',
     'CREATE INDEX IF NOT EXISTS idx_novels_live ON novels(is_live, hidden, published_at)',
     'CREATE INDEX IF NOT EXISTS idx_sessions_seen ON sessions(seen)',
+    'CREATE INDEX IF NOT EXISTS idx_ch_ver_novel ON chapters(ver, novel_id, idx)',
     'CREATE TABLE IF NOT EXISTS payments (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, plan_id TEXT NOT NULL, plan_name TEXT NOT NULL, months INTEGER NOT NULL, amount TEXT NOT NULL, method TEXT NOT NULL, sender TEXT NOT NULL, proof TEXT NOT NULL, note TEXT NOT NULL DEFAULT \'\', status TEXT NOT NULL DEFAULT \'pending\', reason TEXT NOT NULL DEFAULT \'\', created_at INTEGER NOT NULL, decided_at INTEGER NOT NULL DEFAULT 0)',
     'CREATE INDEX IF NOT EXISTS idx_pay_user ON payments(user_id, created_at)',
     'CREATE INDEX IF NOT EXISTS idx_pay_status ON payments(status, created_at)',
@@ -168,6 +171,7 @@ async function ensureSchema(env) {
   for (const [c, d] of [['author_uid', 'INTEGER NOT NULL DEFAULT 0'], ['status', "TEXT NOT NULL DEFAULT 'ok'"]]) {
     try { await env.DB.prepare('SELECT ' + c + ' FROM news LIMIT 1').first(); } catch (e) { try { await env.DB.prepare('ALTER TABLE news ADD COLUMN ' + c + ' ' + d).run(); } catch (e2) {} }
   }
+  try { await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('schema_v',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(JSON.stringify({ v: SCHEMA_V })).run(); } catch (e) {}
   migrated = true;
 }
 
@@ -2949,7 +2953,7 @@ async function maintenanceDue(env, ms) {
 }
 
 /* ---------- كاش الحافة: endpoints عامة بتتقرا كتير (ثواني قليلة) ---------- */
-const EDGE_TTL = { '/api/novels': 60, '/api/site-covers': 120, '/api/trending': 120, '/api/authors': 120, '/api/reads': 60, '/api/tts/ready': 60, '/api/premium-info': 60, '/api/bcast': 30, '/api/news': 60, '/api/fans': 60 };
+const EDGE_TTL = { '/api/novels': 300, '/api/site-covers': 300, '/api/trending': 300, '/api/authors': 300, '/api/reads': 120, '/api/tts/ready': 300, '/api/premium-info': 300, '/api/bcast': 30, '/api/news': 120, '/api/fans': 120 };
 
 /* ---------- الراوتر ---------- */
 export default {
@@ -3094,7 +3098,7 @@ async function route(request, env) {
       `SELECT n.id,n.user_id,n.l_title,n.l_author,n.l_genre,n.l_tags,n.l_synopsis,n.l_cover,n.l_extra,n.published_at,u.name AS owner
        FROM novels n JOIN users u ON u.id=n.user_id WHERE n.is_live=1 AND n.hidden=0 ORDER BY n.published_at DESC LIMIT 500`).all();
     const chs = (await env.DB.prepare(
-      `SELECT c.novel_id,c.idx,c.title,c.locked FROM chapters c JOIN novels n ON n.id=c.novel_id WHERE n.is_live=1 AND n.hidden=0 AND c.ver='l' ORDER BY c.novel_id,c.idx`).all()).results;
+      `SELECT c.novel_id,c.idx,c.title,c.locked FROM chapters c WHERE c.ver='l' AND c.novel_id IN (SELECT id FROM novels WHERE is_live=1 AND hidden=0) ORDER BY c.novel_id,c.idx`).all()).results;
     const byNovel = {};
     const chapLocked = {};
     chs.forEach((c) => { (byNovel[c.novel_id] = byNovel[c.novel_id] || []).push({ title: c.title, locked: !!c.locked }); if (c.locked) chapLocked[c.novel_id] = true; });
