@@ -1,0 +1,23 @@
+name: swap-server-file
+on:
+  push:
+    paths:
+      - '.github/workflows/swap.yml'
+permissions:
+  contents: write
+jobs:
+  swap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: put the uploaded file in place
+        run: |
+          f=""
+          for c in server/src/1-index2.js server/src/index2.js; do if [ -f "$c" ]; then f="$c"; fi; done
+          if [ -z "$f" ]; then echo "nothing to swap"; exit 0; fi
+          mv "$f" server/src/index.js
+          git add -A
+          git -c user.name=abdoalradad-cmd -c user.email=abdoalradad-cmd@users.noreply.github.com commit -m "site-covers: approved title/subtitle for requested siteIds only"
+          git push origin HEAD:main
