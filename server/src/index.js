@@ -3012,14 +3012,20 @@ async function route(request, env) {
 
   /* ----- عام: الروايات المعتمدة ----- */
   if (path === '/api/site-covers' && m === 'GET') {
-    /* أغلفة روايات الموقع المرتبطة بنسخة سيرفر: النسخة دي هي اللي تتعرض بدل الغلاف القديم المرفوع مع الموقع */
-    const { results } = await env.DB.prepare("SELECT d_cover,l_cover,d_extra,l_extra FROM novels WHERE l_extra LIKE '%\"siteId\"%' OR d_extra LIKE '%\"siteId\"%'").all();
-    const covers = {};
+    /* أغلفة + بيانات روايات الموقع المرتبطة بنسخة سيرفر: بس للأيديهات اللي الموقع بيطلبها، ومن الصفوف الحيّة فقط */
+    const ids = (url.searchParams.get('ids') || '').split(',').map((s) => s.trim()).filter((s) => /^[A-Za-z0-9._-]{2,64}$/.test(s)).slice(0, 200);
+    const want = new Set(ids);
+    const { results } = await env.DB.prepare("SELECT l_title,l_cover,l_extra,d_cover,d_extra FROM novels WHERE is_live=1 AND (l_extra LIKE '%\"siteId\"%' OR d_extra LIKE '%\"siteId\"%')").all();
+    const covers = {}, meta = {};
     for (const r of results) {
-      const sid = extraOf(r.d_extra).siteId || extraOf(r.l_extra).siteId, cv = r.d_cover || r.l_cover;
-      if (sid && cv && /^https:\/\//i.test(cv)) covers[sid] = cv;
+      const x = extraOf(r.l_extra), sid = String(x.siteId || extraOf(r.d_extra).siteId || '');
+      if (!sid) continue;
+      if (want.size && !want.has(sid)) continue;
+      const cv = r.d_cover || r.l_cover;
+      if (cv && /^https:\/\//i.test(cv)) covers[sid] = cv;
+      if (want.size && r.l_title) meta[sid] = { t: r.l_title, s: x.subtitle || '' };
     }
-    return json({ covers }, 200, { 'Cache-Control': 'public, max-age=30' });
+    return json({ covers, meta }, 200, { 'Cache-Control': 'public, max-age=30' });
   }
   if (path === '/api/novels' && m === 'GET') {
     const { results } = await env.DB.prepare(
