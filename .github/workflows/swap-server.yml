@@ -1,0 +1,22 @@
+name: swap-server
+on:
+  push:
+    paths:
+      - '.github/workflows/swap-server.yml'
+permissions:
+  contents: write
+jobs:
+  swap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: move build into place
+        run: |
+          set -e
+          shopt -s nullglob
+          for f in *new.js; do git mv -f "$f" server/src/index.js; done
+          git config user.name radpad-bot
+          git config user.email radpad-bot@users.noreply.github.com
+          git add -A
+          git commit -m "deploy server/src/index.js" || true
+          git push
