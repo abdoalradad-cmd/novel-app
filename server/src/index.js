@@ -309,6 +309,7 @@ async function getSetting(env, k) {
 const setSetting = (env, k, v) => { _sc.delete(k); return env.DB.prepare('INSERT INTO settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind(k, JSON.stringify(v)).run(); };
 /* بصمة الروايات للقرّاء: صف واحد صغير في settings بيتزوّد مع أي نشر أو تعديل.
    البولنج بيقرأ الصف ده لوحده (صف واحد) بدل ما يعدّ صفوف novels وchapters كل مرة. */
+const ensureTtsSrc = async (env) => { try { await env.DB.prepare('SELECT src FROM tts_ch LIMIT 1').first(); } catch (e) { try { await env.DB.prepare("ALTER TABLE tts_ch ADD COLUMN src TEXT NOT NULL DEFAULT ''").run(); } catch (e2) {} } };
 const bumpNvVer = (env) => env.DB.prepare('INSERT INTO settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind('nvver', JSON.stringify(String(Date.now()))).run().catch(() => {});
 const DEFAULT_PLANS = [{ id: 'm1', name: 'شهر', months: 1, price: '50', old: '', badge: '' }, { id: 'm6', name: '6 شهور', months: 6, price: '250', old: '300', badge: 'وفّر 17%' }, { id: 'y1', name: 'سنة', months: 12, price: '450', old: '600', badge: 'الأوفر' }];
 function cleanPlans(p) {
@@ -4130,6 +4131,7 @@ async function route(request, env) {
     }
     // اللي ناقص صوت: روايات وفصول من غير صوت، وفصول نصها اتغيّر بعد آخر تحويل
     if (path === '/api/admin/tts/ingest' && m === 'POST') { // إدخال صوت جاهز من جلسة الصوت: فصل واحد، مربوط ببصمة نص الفصل الحالي، بدون أي مزوّد
+      await ensureTtsSrc(env);
       const b = await body(request, 40000000).catch(() => ({}));
       const nid = str(b.nid, 80).trim(), ix = parseInt(b.idx, 10), sigIn = String(b.text_sha256 || '').toLowerCase();
       if (!nid || !Number.isInteger(ix) || ix < 0) return fail('حدد الرواية والفصل');
@@ -4198,6 +4200,7 @@ async function route(request, env) {
       return json({ ok: true, nid, idx: ix, ch_id: cur.id, nparts: bufs.length, secs, fmt: ext, bytes: total, chars, ranges, text_sha256: srcSig, notify: 'pending' });
     }
     if (path === '/api/admin/tts/missing' && m === 'GET') {
+      await ensureTtsSrc(env);
       const { results: nv } = await env.DB.prepare("SELECT id,l_title,l_extra FROM novels WHERE is_live=1 AND hidden=0 ORDER BY published_at DESC").all();
       const { results: ch } = await env.DB.prepare("SELECT novel_id,idx,title,content FROM chapters WHERE ver='l' AND novel_id IN (SELECT id FROM novels WHERE is_live=1 AND hidden=0) ORDER BY novel_id,idx").all();
       const { results: tt } = await env.DB.prepare('SELECT nid,idx,status,text,sig,src FROM tts_ch').all();
