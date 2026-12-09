@@ -7,6 +7,7 @@ on:
     paths-ignore:
       - 'server/**'
       - '.github/workflows/deploy-server.yml'
+      - '.github/workflows/build-apk.yml'
 
 jobs:
   build:
@@ -117,7 +118,10 @@ jobs:
         run: |
           V=$(tr -d '[:space:]' < APP_VERSION)
           mkdir -p out
-          cp android/app/build/outputs/apk/debug/app-debug.apk "out/RadPad-v${V}-${{ github.run_number }}.apk"
+          F="out/RadPad-v${V}-${{ github.run_number }}.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$F"
+          # نسخة باسم ثابت: لينك /releases/latest/download/RadPad.apk يفضل شغال مع كل إصدار
+          cp "$F" out/RadPad.apk
           ls -la out
 
       - name: Upload APK
@@ -132,5 +136,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           V=$(tr -d '[:space:]' < APP_VERSION)
-          F=$(ls out/*.apk | head -1)
-          gh release create "build-${{ github.run_number }}" "$F" --target "${{ github.sha }}" --title "RadPad v${V} (build ${{ github.run_number }})" --notes "حمّل ملف الـ APK مباشرة وثبّته." --latest
+          F=$(ls out/RadPad-v*.apk | head -1)
+          gh release create "build-${{ github.run_number }}" "$F" out/RadPad.apk --target "${{ github.sha }}" --title "RadPad v${V} (build ${{ github.run_number }})" --notes "حمّل ملف الـ APK مباشرة وثبّته." --latest
