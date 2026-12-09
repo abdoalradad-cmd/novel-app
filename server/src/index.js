@@ -3343,7 +3343,18 @@ async function route(request, env) {
   if (path === '/api/pc' && m === 'GET') {
     const nid = str(url.searchParams.get('nid'), 64), ch = Math.max(0, Math.min(9999, Math.floor(+url.searchParams.get('ch') || 0)));
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(nid)) return fail('رواية غير صحيحة');
-    const { results } = await env.DB.prepare("SELECT id,para,uid,name,avatar,kind,text,emoji,reply_to,ts FROM pcomments WHERE nid=? AND ch=? AND status='ok' ORDER BY id ASC LIMIT 500").bind(nid, ch).all();
+    /* عدّادات بس لكل الفقرات: request واحد صغير لكل فصل، من غير أي نصوص تعليقات */
+    if (url.searchParams.get('counts')) {
+      const { results } = await env.DB.prepare("SELECT para, COUNT(*) AS n FROM pcomments WHERE nid=? AND ch=? AND status='ok' GROUP BY para").bind(nid, ch).all();
+      const counts = {}; results.forEach((r) => { counts[r.para] = r.n; });
+      return json({ counts }, 200, { 'Cache-Control': 'public, max-age=60' });
+    }
+    /* فقرة واحدة بس (لما القارئ يضغط على العدّاد) */
+    const para = url.searchParams.get('para');
+    const hasPara = para !== null && para !== '' && !isNaN(+para);
+    const q = "SELECT id,para,uid,name,avatar,kind,text,emoji,reply_to,ts FROM pcomments WHERE nid=? AND ch=? AND status='ok'" + (hasPara ? ' AND para=?' : '') + ' ORDER BY id ASC LIMIT 500';
+    const args = hasPara ? [nid, ch, Math.max(0, Math.floor(+para))] : [nid, ch];
+    const { results } = await env.DB.prepare(q).bind(...args).all();
     return json({ items: results.map((r) => ({ id: r.id, para: r.para, uid: r.uid, name: r.name, avatar: r.avatar, kind: r.kind, text: r.text, emoji: r.emoji, replyTo: r.reply_to, ts: r.ts })) }, 200, { 'Cache-Control': 'no-store' });
   }
 
