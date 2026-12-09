@@ -306,6 +306,9 @@ async function getSetting(env, k) {
   return raw ? parseJson(raw) : {};
 }
 const setSetting = (env, k, v) => { _sc.delete(k); return env.DB.prepare('INSERT INTO settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind(k, JSON.stringify(v)).run(); };
+/* بصمة الروايات للقرّاء: صف واحد صغير في settings بيتزوّد مع أي نشر أو تعديل.
+   البولنج بيقرأ الصف ده لوحده (صف واحد) بدل ما يعدّ صفوف novels وchapters كل مرة. */
+const bumpNvVer = (env) => env.DB.prepare('INSERT INTO settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind('nvver', JSON.stringify(String(Date.now()))).run().catch(() => {});
 const DEFAULT_PLANS = [{ id: 'm1', name: 'شهر', months: 1, price: '50', old: '', badge: '' }, { id: 'm6', name: '6 شهور', months: 6, price: '250', old: '300', badge: 'وفّر 17%' }, { id: 'y1', name: 'سنة', months: 12, price: '450', old: '600', badge: 'الأوفر' }];
 function cleanPlans(p) {
   const arr = Array.isArray(p) && p.length ? p : DEFAULT_PLANS, out = [];
@@ -3099,8 +3102,8 @@ async function route(request, env) {
   }
   /* بصمة سريعة لحالة الروايات — التطبيق بيسأل عنها كل 15 ثانية علشان الفصل الجديد يظهر فورًا */
   if (path === '/api/novels/ver' && m === 'GET') {
-    const r = await env.DB.prepare("SELECT (SELECT COUNT(*) FROM novels) AS n1, (SELECT COALESCE(MAX(rowid),0) FROM novels) AS m1, (SELECT COUNT(*) FROM chapters) AS n2, (SELECT COALESCE(MAX(rowid),0) FROM chapters) AS m2").first();
-    return json({ v: [r.n1, r.m1, r.n2, r.m2].join('.') }, 200, { 'Cache-Control': 'public, max-age=5' });
+    const r = await env.DB.prepare("SELECT v FROM settings WHERE k='nvver'").first();
+    return json({ v: (r && r.v) ? String(r.v) : '0' }, 200, { 'Cache-Control': 'public, max-age=5' });
   }
 
   if (path === '/api/novels' && m === 'GET') {
@@ -3583,6 +3586,7 @@ async function route(request, env) {
     if (!r || (r.user_id !== user.id && user.role !== 'admin')) return fail('الرواية مش موجودة', 404);
     const up = (raw) => JSON.stringify({ ...parseJson(raw), paper: !!b.paper });
     await env.DB.prepare('UPDATE novels SET d_extra=?,l_extra=? WHERE id=?').bind(up(r.d_extra), up(r.l_extra), r.id).run();
+    await bumpNvVer(env);
     return json({ ok: true, paper: !!b.paper });
   }
   if ((g = /^\/api\/my\/novels\/(\d+)\/visibility$/.exec(path)) && m === 'PUT') {
@@ -3592,6 +3596,7 @@ async function route(request, env) {
       : await env.DB.prepare('SELECT id FROM novels WHERE id=? AND user_id=?').bind(+g[1], user.id).first();
     if (!own) return fail('الرواية مش موجودة', 404);
     await env.DB.prepare('UPDATE novels SET hidden=? WHERE id=?').bind(b.hidden ? 1 : 0, +g[1]).run();
+    await bumpNvVer(env);
     return json({ ok: true, hidden: !!b.hidden });
   }
   if (path === '/api/premium/keys' && m === 'GET') {
@@ -3751,10 +3756,12 @@ async function route(request, env) {
         env.DB.prepare("UPDATE novels SET d_title=?,d_author=?,d_genre=?,d_tags=?,d_synopsis=?,d_cover=?,d_extra=?,updated_at=?,status=CASE WHEN status='pending' THEN 'pending' ELSE 'draft' END WHERE id=?")
           .bind(n.title, n.author || user.name, n.genre, JSON.stringify(n.tags), n.synopsis, n.cover, n.extra, Date.now(), id),
         ...chapterStmts(env, id, 'd', n.chapters)]);
+      await bumpNvVer(env);
       return json({ ok: true });
     }
     if (m === 'DELETE') {
       await env.DB.batch([env.DB.prepare('DELETE FROM chapters WHERE novel_id=?').bind(id), env.DB.prepare('DELETE FROM novels WHERE id=?').bind(id)]);
+      await bumpNvVer(env);
       return json({ ok: true });
     }
   }
@@ -3830,6 +3837,7 @@ async function route(request, env) {
         env.DB.prepare('UPDATE novels SET l_title=d_title,l_author=d_author,l_genre=d_genre,l_tags=d_tags,l_synopsis=d_synopsis,l_cover=d_cover,l_extra=d_extra,is_live=1,status=?,reject_reason=?,published_at=COALESCE(published_at,?),updated_at=? WHERE id=?').bind('approved', '', now, now, id),
         env.DB.prepare("DELETE FROM chapters WHERE novel_id=? AND ver='l'").bind(id),
         env.DB.prepare("INSERT INTO chapters (novel_id,ver,idx,title,content,locked) SELECT novel_id,'l',idx,title,content,locked FROM chapters WHERE novel_id=? AND ver='d'").bind(id)]);
+      await bumpNvVer(env);
       try { if (extraOf(r.d_extra).siteId) await applyServerVault(env); } catch (e) {}
       try {
         const newCnt = (await env.DB.prepare("SELECT COUNT(*) AS n FROM chapters WHERE novel_id=? AND ver='l'").bind(id).first()).n;
@@ -3854,6 +3862,7 @@ async function route(request, env) {
     }
     if ((g = /^\/api\/admin\/novels\/(\d+)\/unpublish$/.exec(path)) && m === 'POST') {
       await env.DB.prepare("UPDATE novels SET is_live=0,status='draft',updated_at=? WHERE id=?").bind(Date.now(), +g[1]).run();
+      await bumpNvVer(env);
       return json({ ok: true });
     }
     if (path === '/api/admin/backup' && m === 'GET') {
@@ -4383,6 +4392,7 @@ async function route(request, env) {
         await env.DB.batch([...chapterStmts(env, id, 'd', n.chapters), ...chapterStmts(env, id, 'l', n.chapters)]);
       }
       try { await applyServerVault(env); } catch (e) {}
+      await bumpNvVer(env);
       return json({ ok: true, id, chapters: n.chapters.length });
     }
     if (path === '/api/admin/vault' && m === 'PUT') {
@@ -4551,6 +4561,7 @@ async function route(request, env) {
     }
     if ((g = /^\/api\/admin\/novels\/(\d+)$/.exec(path)) && m === 'DELETE') {
       await env.DB.batch([env.DB.prepare('DELETE FROM chapters WHERE novel_id=?').bind(+g[1]), env.DB.prepare('DELETE FROM novels WHERE id=?').bind(+g[1])]);
+      await bumpNvVer(env);
       return json({ ok: true });
     }
     if (path === '/api/admin/live' && m === 'GET') {
