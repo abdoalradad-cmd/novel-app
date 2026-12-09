@@ -2638,6 +2638,9 @@ async function pubPickProv(env, conf, nid) {
   return best ? best.p : conf.defProv;
 }
 async function pubAutoQueue(env, r, nid) { // بيحط فصول الرواية المنشورة في طابور الرداد (الحساب الأفضى)
+  // ملغي: ممنوع أي تحويل صوت تلقائي على السيرفر (كل المزوّدين جوجل = فلوس بدون موافقة). الإدارة هي اللي بتحوّل يدويًا.
+  return 0;
+  /* eslint-disable no-unreachable */
   if (!env.TTS_BUCKET) return 0;
   const conf = await getTtsConf(env), now = Date.now(), ex = extraOf(r.l_extra), rel = ex.rel || [];
   const { results } = await env.DB.prepare("SELECT idx,title,content FROM chapters WHERE novel_id=? AND ver='l' ORDER BY idx").bind(r.id).all();
