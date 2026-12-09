@@ -168,6 +168,7 @@ async function ensureSchema(env) {
   try { await env.DB.prepare('SELECT fmt FROM tts_ch LIMIT 1').first(); } catch (e) { try { await env.DB.prepare("ALTER TABLE tts_ch ADD COLUMN fmt TEXT NOT NULL DEFAULT 'wav'").run(); } catch (e2) {} }
   for (const [c, d] of [['fmt', "TEXT NOT NULL DEFAULT 'wav'"], ['mp3_meta', "TEXT NOT NULL DEFAULT ''"]]) { try { await env.DB.prepare('SELECT ' + c + ' FROM tts_gen_stage LIMIT 1').first(); } catch (e) { try { await env.DB.prepare('ALTER TABLE tts_gen_stage ADD COLUMN ' + c + ' ' + d).run(); } catch (e2) {} } } // جيل مجهّز بصيغة MP3: fmt + mp3_meta (kbps + مدد الأجزاء)
   try { await env.DB.prepare('SELECT prov FROM tts_ch LIMIT 1').first(); } catch (e) { await env.DB.prepare("ALTER TABLE tts_ch ADD COLUMN prov TEXT NOT NULL DEFAULT 'rd1'").run(); }
+  try { await env.DB.prepare('SELECT src FROM tts_ch LIMIT 1').first(); } catch (e) { await env.DB.prepare("ALTER TABLE tts_ch ADD COLUMN src TEXT NOT NULL DEFAULT ''").run(); }
   for (const [c, d] of [['author_uid', 'INTEGER NOT NULL DEFAULT 0'], ['status', "TEXT NOT NULL DEFAULT 'ok'"]]) {
     try { await env.DB.prepare('SELECT ' + c + ' FROM news LIMIT 1').first(); } catch (e) { try { await env.DB.prepare('ALTER TABLE news ADD COLUMN ' + c + ' ' + d).run(); } catch (e2) {} }
   }
@@ -4190,7 +4191,8 @@ async function route(request, env) {
       }
       if (ranges.length !== bufs.length || ranges[0][0] !== 0 || ranges[ranges.length - 1][1] !== chars || ranges.some((x) => !(x[1] > x[0]) || x[1] > chars)) return fail('تعذّر تقسيم نص الفصل على الأجزاء', 500);
       const now = Date.now();
-      const up = await env.DB.prepare("UPDATE tts_ch SET parts=?, nparts=?, done=?, secs=?, fmt=?, status='done', owner='', lock_until=0, retry_at=0, err='', updated=? WHERE id=? AND nid=? AND idx=? AND updated=?").bind(JSON.stringify(ranges), bufs.length, bufs.length, secs, ext, now, cur.id, nid, ix, cur.updated).run();
+      let srcNow = ''; try { const nn = /^u\d+$/.test(nid) ? +nid.slice(1) : 0; const ch0 = nn ? await env.DB.prepare("SELECT title,content FROM chapters WHERE novel_id=? AND ver='l' AND idx=?").bind(nn, ix).first() : null; if (ch0) srcNow = await hexOf(enc.encode(String(ch0.title || '') + '\n' + String(ch0.content || ''))); } catch (e) {}
+      const up = await env.DB.prepare("UPDATE tts_ch SET parts=?, nparts=?, done=?, secs=?, fmt=?, src=?, status='done', owner='', lock_until=0, retry_at=0, err='', updated=? WHERE id=? AND nid=? AND idx=? AND updated=?").bind(JSON.stringify(ranges), bufs.length, bufs.length, secs, ext, srcNow, now, cur.id, nid, ix, cur.updated).run();
       if (!(up && up.meta && up.meta.changes)) return fail('الفصل اتغيّر أثناء الرفع — أعد المحاولة', 409);
       await env.DB.prepare("INSERT OR IGNORE INTO tts_notify_gen (nid,idx,ch_id,ts,res) VALUES (?,?,?,?,'')").bind(nid, ix, cur.id, now).run();
       return json({ ok: true, nid, idx: ix, ch_id: cur.id, nparts: bufs.length, secs, fmt: ext, bytes: total, chars, ranges, text_sha256: srcSig, notify: 'pending' });
@@ -4198,33 +4200,37 @@ async function route(request, env) {
     if (path === '/api/admin/tts/missing' && m === 'GET') {
       const { results: nv } = await env.DB.prepare("SELECT id,l_title,l_extra FROM novels WHERE is_live=1 AND hidden=0 ORDER BY published_at DESC").all();
       const { results: ch } = await env.DB.prepare("SELECT novel_id,idx,title,content FROM chapters WHERE ver='l' AND novel_id IN (SELECT id FROM novels WHERE is_live=1 AND hidden=0) ORDER BY novel_id,idx").all();
-      const { results: tt } = await env.DB.prepare('SELECT nid,idx,status,text FROM tts_ch').all();
+      const { results: tt } = await env.DB.prepare('SELECT nid,idx,status,text,sig,src FROM tts_ch').all();
       const map = new Map(); tt.forEach((r) => map.set(r.nid + '#' + r.idx, r));
       const norm = (x) => String(x || '').replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\u0640/g, '').replace(/[\u064B-\u0652]/g, '').replace(/\s+/g, ' ').trim();
       const byNovel = {}; ch.forEach((c) => { (byNovel[c.novel_id] = byNovel[c.novel_id] || []).push(c); });
-      const novels = [], chapters = [], tot = { novels: 0, chapters: 0, voiced: 0, missing: 0, changed: 0, off: 0, pending: 0 };
+      const srcOf = new Map(); // بصمة نص الفصل الخام كما هو في القاعدة (بدون أي تجهيز) — هي المرجع لمقارنة «النص اتغيّر»
+      for (const c of ch) { const h = await crypto.subtle.digest('SHA-256', enc.encode(String(c.title || '') + '\n' + String(c.content || ''))); srcOf.set(c.novel_id + '#' + c.idx, [...new Uint8Array(h)].map((x) => x.toString(16).padStart(2, '0')).join('')); }
+      const novels = [], chapters = [], tot = { novels: 0, chapters: 0, voiced: 0, missing: 0, changed: 0, off: 0, pending: 0, nosig: 0 };
       nv.forEach((n) => {
         let sid = ''; try { sid = String((JSON.parse(n.l_extra || '{}') || {}).siteId || ''); } catch (e) {}
         const keys = sid ? [sid, 'u' + n.id] : ['u' + n.id];
         const list = byNovel[n.id] || [];
-        let v = 0, ms = 0, cg = 0, of = 0, pd = 0;
+        let v = 0, ms = 0, cg = 0, of = 0, pd = 0, ns = 0;
         list.forEach((c) => {
           let row = null; for (const k of keys) { const r = map.get(k + '#' + c.idx); if (r) { row = r; break; } }
-          const cn = norm(c.content);
+          const cn = norm(c.content), curSrc = srcOf.get(n.id + '#' + c.idx) || '';
           let state;
           if (!row) state = 'missing';
           else if (row.status === 'off') state = 'off';
           else if (row.status !== 'done') state = 'pending';
-          else { const tn = norm(row.text); state = (tn && cn && (tn === cn || tn.endsWith(cn))) ? 'done' : 'changed'; }
-          if (state === 'done') v++; else if (state === 'missing') ms++; else if (state === 'changed') cg++; else if (state === 'off') of++; else pd++;
-          if (state !== 'done') chapters.push({ nid: keys[0], nid2: keys[1] || '', novel: n.l_title, idx: c.idx, ctitle: String(c.title || ''), len: cn.length, state, status: row ? row.status : '', tlen: row ? norm(row.text).length : 0 });
+          else if (row.src && curSrc && row.src !== curSrc) state = 'changed'; // بصمة النص الخام اتغيّرت فعلًا بعد التحويل
+          else if (!row.sig) state = 'nosig'; // صوت موجود لكن مفيش بصمة نص متخزنة — مش «اتغيّر»، ومحتاجش تحويل تاني
+          else state = 'done';
+          if (state === 'done') v++; else if (state === 'missing') ms++; else if (state === 'changed') cg++; else if (state === 'off') of++; else if (state === 'nosig') ns++; else pd++;
+          if (state !== 'done') chapters.push({ nid: keys[0], nid2: keys[1] || '', novel: n.l_title, idx: c.idx, ctitle: String(c.title || ''), len: cn.length, state, status: row ? row.status : '', tlen: row ? String(row.text || '').length : 0 });
         });
-        if (list.length) novels.push({ nid: keys[0], title: n.l_title, chapters: list.length, voiced: v, missing: ms, changed: cg, off: of, pending: pd });
-        tot.chapters += list.length; tot.voiced += v; tot.missing += ms; tot.changed += cg; tot.off += of; tot.pending += pd;
+        if (list.length) novels.push({ nid: keys[0], title: n.l_title, chapters: list.length, voiced: v, missing: ms, changed: cg, off: of, pending: pd, nosig: ns });
+        tot.chapters += list.length; tot.voiced += v; tot.missing += ms; tot.changed += cg; tot.off += of; tot.pending += pd; tot.nosig += ns;
       });
       const need = novels.filter((x) => (x.missing + x.changed + x.pending) > 0).sort((a, b) => (b.missing + b.changed) - (a.missing + a.changed));
       tot.novels = need.length;
-      const ord = { missing: 0, changed: 1, pending: 2, off: 3 };
+      const ord = { missing: 0, changed: 1, pending: 2, nosig: 3, off: 4 };
       chapters.sort((a, b) => (ord[a.state] - ord[b.state]) || String(a.novel).localeCompare(String(b.novel)) || (a.idx - b.idx));
       return json({ totals: tot, novels: need, chapters: chapters.slice(0, 1000), cut: Math.max(0, chapters.length - 1000) });
     }
