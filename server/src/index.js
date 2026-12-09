@@ -4128,6 +4128,53 @@ async function route(request, env) {
       return json({ ok: true, ...(await ttsStats(env)) });
     }
     // اللي ناقص صوت: روايات وفصول من غير صوت، وفصول نصها اتغيّر بعد آخر تحويل
+    if (path === '/api/admin/tts/ingest' && m === 'POST') { // إدخال صوت جاهز من جلسة الصوت: فصل واحد، مربوط ببصمة نص الفصل الحالي، بدون أي مزوّد
+      const b = await body(request, 40000000).catch(() => ({}));
+      const nid = str(b.nid, 80).trim(), ix = parseInt(b.idx, 10), sigIn = String(b.text_sha256 || '').toLowerCase();
+      if (!nid || !Number.isInteger(ix) || ix < 0) return fail('حدد الرواية والفصل');
+      if (!/^[0-9a-f]{64}$/.test(sigIn)) return fail('text_sha256 مطلوب (64 حرف hex)');
+      if (!env.TTS_BUCKET) return fail('التخزين مش متفعّل', 503);
+      const cur = await env.DB.prepare('SELECT id,nid,idx,text,nparts,fmt,status,lock_until,updated FROM tts_ch WHERE nid=? AND idx=?').bind(nid, ix).first();
+      if (!cur) return fail('الفصل مش موجود في طابور الصوت — ضيفه للطابور الأول', 404);
+      if (cur.status === 'running' && (cur.lock_until || 0) > Date.now()) return fail('الفصل بيتحوّل دلوقتي — استنى يخلص', 409);
+      const hexOf = async (buf) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))].map((x) => x.toString(16).padStart(2, '0')).join('');
+      const srcSig = await hexOf(enc.encode(cur.text));
+      if (srcSig !== sigIn) return json({ error: 'الصوت مش مطابق لنص الفصل الحالي — هات النص الجديد وحوّله من جديد', current_text_sha256: srcSig, chars: cur.text.length }, 409);
+      const arr = Array.isArray(b.parts) ? b.parts : [];
+      if (!arr.length || arr.length > 60) return fail('الأجزاء لازم تكون من 1 لـ 60 جزء');
+      const bufs = [], shas = []; let total = 0, mime = '';
+      for (let i = 0; i < arr.length; i++) {
+        const p = arr[i] || {}, pm = String(p.mime || '').toLowerCase();
+        if (pm !== 'audio/wav' && pm !== 'audio/mpeg') return fail('نوع الصوت لازم يكون audio/wav أو audio/mpeg (جزء ' + i + ')');
+        if (mime && pm !== mime) return fail('كل الأجزاء لازم تكون بنفس النوع');
+        mime = pm;
+        let bin; try { bin = atob(String(p.b64 || '')); } catch (e) { return fail('جزء مش base64 صحيح: ' + i); }
+        if (bin.length < 800 || bin.length > 30000000) return fail('حجم الجزء غير منطقي: ' + i);
+        total += bin.length;
+        if (total > 24000000) return fail('حجم الصوت الكلي أكبر من 24 ميجا — قسّمه على دفعات أصغر');
+        const u8 = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+        bufs.push(u8); shas.push(await hexOf(u8));
+      }
+      const ext = mime === 'audio/mpeg' ? 'mp3' : 'wav';
+      let secs = 0;
+      if (ext === 'wav') {
+        for (let i = 0; i < bufs.length; i++) {
+          const u = bufs[i], dv = new DataView(u.buffer, u.byteOffset, u.byteLength), td = new TextDecoder('ascii');
+          const ok = u.byteLength >= 44 && td.decode(u.subarray(0, 4)) === 'RIFF' && td.decode(u.subarray(8, 12)) === 'WAVE' && dv.getUint16(20, true) === 1 && dv.getUint16(22, true) === 1 && dv.getUint32(24, true) === 24000 && dv.getUint16(34, true) === 16;
+          if (!ok) return fail('الجزء ' + i + ' مش WAV بصيغة 24kHz/16bit/mono');
+        }
+        secs = Math.round(bufs.reduce((a, u) => a + (u.byteLength - 44) / 48000, 0) * 10) / 10;
+      } else { secs = Math.round(Math.max(0, +b.secs || 0) * 10) / 10; if (!(secs > 0)) return fail('مع MP3 لازم تبعت secs (مدة الصوت بالثواني)'); }
+      const put = [];
+      try { for (let i = 0; i < bufs.length; i++) { const k = 'c/' + cur.id + '/' + i + '.' + ext; await env.TTS_BUCKET.put(k, bufs[i], { httpMetadata: { contentType: mime }, customMetadata: { sha256: shas[i] } }); put.push(k); } }
+      catch (e) { for (const k of put) { try { await env.TTS_BUCKET.delete(k); } catch (e2) {} } return fail('فشل تخزين الصوت — حاول تاني', 502); }
+      const ranges = arr.every((p) => Number.isInteger(p && p.start) && Number.isInteger(p && p.end) && p.end > p.start) ? arr.map((p) => [p.start, p.end]) : [];
+      const now = Date.now();
+      const up = await env.DB.prepare("UPDATE tts_ch SET parts=?, nparts=?, done=?, secs=?, fmt=?, status='done', owner='', lock_until=0, retry_at=0, err='', updated=? WHERE id=? AND nid=? AND idx=? AND updated=?").bind(JSON.stringify(ranges), bufs.length, bufs.length, secs, ext, now, cur.id, nid, ix, cur.updated).run();
+      if (!(up && up.meta && up.meta.changes)) return fail('الفصل اتغيّر أثناء الرفع — أعد المحاولة', 409);
+      await env.DB.prepare("INSERT OR IGNORE INTO tts_notify_gen (nid,idx,ch_id,ts,res) VALUES (?,?,?,?,'')").bind(nid, ix, cur.id, now).run();
+      return json({ ok: true, nid, idx, ch_id: cur.id, nparts: bufs.length, secs, fmt: ext, bytes: total, text_sha256: srcSig, notify: 'pending' });
+    }
     if (path === '/api/admin/tts/missing' && m === 'GET') {
       const { results: nv } = await env.DB.prepare("SELECT id,l_title,l_extra FROM novels WHERE is_live=1 AND hidden=0 ORDER BY published_at DESC").all();
       const { results: ch } = await env.DB.prepare("SELECT novel_id,idx,title,content FROM chapters WHERE ver='l' AND novel_id IN (SELECT id FROM novels WHERE is_live=1 AND hidden=0) ORDER BY novel_id,idx").all();
