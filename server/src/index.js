@@ -4168,12 +4168,32 @@ async function route(request, env) {
       const put = [];
       try { for (let i = 0; i < bufs.length; i++) { const k = 'c/' + cur.id + '/' + i + '.' + ext; await env.TTS_BUCKET.put(k, bufs[i], { httpMetadata: { contentType: mime }, customMetadata: { sha256: shas[i] } }); put.push(k); } }
       catch (e) { for (const k of put) { try { await env.TTS_BUCKET.delete(k); } catch (e2) {} } return fail('فشل تخزين الصوت — حاول تاني', 502); }
-      const ranges = arr.every((p) => Number.isInteger(p && p.start) && Number.isInteger(p && p.end) && p.end > p.start) ? arr.map((p) => [p.start, p.end]) : [];
+      const chars = cur.text.length; // حدود الأجزاء بتتحسب هنا من نص الفصل نفسه — أي start/end يبعتها المتصل بتتطنّش
+      if (bufs.length > chars) return fail('عدد الأجزاء أكبر من عدد حروف الفصل');
+      const isSep = (c) => /[\s\p{P}]/u.test(c);
+      const ranges = [];
+      if (bufs.length === 1) ranges.push([0, chars]);
+      else {
+        const b = [0];
+        for (let k = 1; k < bufs.length; k++) {
+          const room = chars - (bufs.length - k); // لازم يفضل حرف واحد على الأقل لكل جزء بعده
+          let x = Math.round((chars * k) / bufs.length);
+          if (x < b[b.length - 1] + 1) x = b[b.length - 1] + 1;
+          if (x > room) x = room;
+          for (let j = x, lim = Math.min(room, x + 60); j < lim && !isSep(cur.text.charAt(j - 1)); j++) x = j + 1; // نلزق الحد على أول فراغ/ترقيم بعد التقسيم المتساوي
+          if (x < b[b.length - 1] + 1) x = b[b.length - 1] + 1;
+          if (x > room) x = room;
+          b.push(x);
+        }
+        b.push(chars);
+        for (let k = 0; k < bufs.length; k++) ranges.push([b[k], b[k + 1]]);
+      }
+      if (ranges.length !== bufs.length || ranges[0][0] !== 0 || ranges[ranges.length - 1][1] !== chars || ranges.some((x) => !(x[1] > x[0]) || x[1] > chars)) return fail('تعذّر تقسيم نص الفصل على الأجزاء', 500);
       const now = Date.now();
       const up = await env.DB.prepare("UPDATE tts_ch SET parts=?, nparts=?, done=?, secs=?, fmt=?, status='done', owner='', lock_until=0, retry_at=0, err='', updated=? WHERE id=? AND nid=? AND idx=? AND updated=?").bind(JSON.stringify(ranges), bufs.length, bufs.length, secs, ext, now, cur.id, nid, ix, cur.updated).run();
       if (!(up && up.meta && up.meta.changes)) return fail('الفصل اتغيّر أثناء الرفع — أعد المحاولة', 409);
       await env.DB.prepare("INSERT OR IGNORE INTO tts_notify_gen (nid,idx,ch_id,ts,res) VALUES (?,?,?,?,'')").bind(nid, ix, cur.id, now).run();
-      return json({ ok: true, nid, idx: ix, ch_id: cur.id, nparts: bufs.length, secs, fmt: ext, bytes: total, text_sha256: srcSig, notify: 'pending' });
+      return json({ ok: true, nid, idx: ix, ch_id: cur.id, nparts: bufs.length, secs, fmt: ext, bytes: total, chars, ranges, text_sha256: srcSig, notify: 'pending' });
     }
     if (path === '/api/admin/tts/missing' && m === 'GET') {
       const { results: nv } = await env.DB.prepare("SELECT id,l_title,l_extra FROM novels WHERE is_live=1 AND hidden=0 ORDER BY published_at DESC").all();
