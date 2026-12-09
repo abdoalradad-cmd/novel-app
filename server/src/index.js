@@ -2956,7 +2956,7 @@ async function maintenanceDue(env, ms) {
 }
 
 /* ---------- كاش الحافة: endpoints عامة بتتقرا كتير (ثواني قليلة) ---------- */
-const EDGE_TTL = { '/api/novels': 60, '/api/site-covers': 300, '/api/trending': 300, '/api/authors': 300, '/api/reads': 120, '/api/tts/ready': 300, '/api/premium-info': 300, '/api/bcast': 30, '/api/news': 120, '/api/fans': 120 };
+const EDGE_TTL = { '/api/novels': 60, '/api/novels/ver': 5, '/api/site-covers': 300, '/api/trending': 300, '/api/authors': 300, '/api/reads': 120, '/api/tts/ready': 300, '/api/premium-info': 300, '/api/bcast': 30, '/api/news': 120, '/api/fans': 120 };
 
 /* ---------- الراوتر ---------- */
 export default {
@@ -3097,6 +3097,12 @@ async function route(request, env) {
     }
     return json({ covers, meta }, 200, { 'Cache-Control': 'public, max-age=30' });
   }
+  /* بصمة سريعة لحالة الروايات — التطبيق بيسأل عنها كل 15 ثانية علشان الفصل الجديد يظهر فورًا */
+  if (path === '/api/novels/ver' && m === 'GET') {
+    const r = await env.DB.prepare("SELECT (SELECT COUNT(*) FROM novels) AS n1, (SELECT COALESCE(MAX(rowid),0) FROM novels) AS m1, (SELECT COUNT(*) FROM chapters) AS n2, (SELECT COALESCE(MAX(rowid),0) FROM chapters) AS m2").first();
+    return json({ v: [r.n1, r.m1, r.n2, r.m2].join('.') }, 200, { 'Cache-Control': 'public, max-age=5' });
+  }
+
   if (path === '/api/novels' && m === 'GET') {
     const { results } = await env.DB.prepare(
       `SELECT n.id,n.user_id,n.l_title,n.l_author,n.l_genre,n.l_tags,n.l_synopsis,n.l_cover,n.l_extra,n.published_at,u.name AS owner
