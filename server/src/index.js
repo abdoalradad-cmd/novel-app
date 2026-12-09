@@ -167,7 +167,7 @@ async function ensureSchema(env) {
     'CREATE TABLE IF NOT EXISTS tts_usage (day TEXT PRIMARY KEY, reqs INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0, chars INTEGER NOT NULL DEFAULT 0, secs REAL NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0, fails INTEGER NOT NULL DEFAULT 0, limited INTEGER NOT NULL DEFAULT 0)']) await env.DB.prepare(q).run();
   try { await env.DB.prepare('SELECT fmt FROM tts_ch LIMIT 1').first(); } catch (e) { try { await env.DB.prepare("ALTER TABLE tts_ch ADD COLUMN fmt TEXT NOT NULL DEFAULT 'wav'").run(); } catch (e2) {} }
   for (const [c, d] of [['fmt', "TEXT NOT NULL DEFAULT 'wav'"], ['mp3_meta', "TEXT NOT NULL DEFAULT ''"]]) { try { await env.DB.prepare('SELECT ' + c + ' FROM tts_gen_stage LIMIT 1').first(); } catch (e) { try { await env.DB.prepare('ALTER TABLE tts_gen_stage ADD COLUMN ' + c + ' ' + d).run(); } catch (e2) {} } } // جيل مجهّز بصيغة MP3: fmt + mp3_meta (kbps + مدد الأجزاء)
-  try { await env.DB.prepare('SELECT prov FROM tts_ch LIMIT 1').first(); } catch (e) { await env.DB.prepare("ALTER TABLE tts_ch ADD COLUMN prov TEXT NOT NULL DEFAULT 'gemini'").run(); }
+  try { await env.DB.prepare('SELECT prov FROM tts_ch LIMIT 1').first(); } catch (e) { await env.DB.prepare("ALTER TABLE tts_ch ADD COLUMN prov TEXT NOT NULL DEFAULT 'rd1'").run(); }
   for (const [c, d] of [['author_uid', 'INTEGER NOT NULL DEFAULT 0'], ['status', "TEXT NOT NULL DEFAULT 'ok'"]]) {
     try { await env.DB.prepare('SELECT ' + c + ' FROM news LIMIT 1').first(); } catch (e) { try { await env.DB.prepare('ALTER TABLE news ADD COLUMN ' + c + ' ' + d).run(); } catch (e2) {} }
   }
@@ -371,10 +371,11 @@ function normRd(x) { // كل إعدادات أداة الرداد (كلها بت
   return { mode: ['A', 'B', 'C'].includes(x.mode) ? x.mode : 'B', analysis: x.analysis === 'local' ? 'local' : 'ai', skipNarration: x.skipNarration === true, humanize: x.humanize !== false, pauseMs: num(x.pauseMs, 380, 0, 3000), batch: Math.round(num(x.batch, 7, 1, 10)), autoWait: x.autoWait !== false, waitSec: Math.round(num(x.waitSec, 16, 0, 60)), narrator: ids.includes(x.narrator) ? x.narrator : 'kareem', archMap: am, pers: ps, anaModel: /^[a-z0-9.\-]{4,60}$/i.test(x.anaModel || '') ? x.anaModel : 'gemini-3-flash-preview', partChars: Math.round(num(x.partChars, 0, 0, 3000)), learn: x.learn !== false, dialect: Math.round(num(x.dialect, 2, 0, 2)), human: Math.round(num(x.human, 1, 0, 2)), tashkeel: Math.round(num(x.tashkeel, 1, 0, 1)) };
 }
 const TTS_DEFAULT = { model: 'gemini-3.8-flash-tts', legacyModel: 'gemini-2.5-flash-preview-tts', style: 'warm, expressive audiobook narration in natural Egyptian Arabic', concurrency: 2, dailyMin: 20, freeMin: 0, priceIn: 0, priceOut: 0,
-  gv: G_VOICES, defProv: 'gemini', novelProv: {} };
-const PROVS = ['gemini', 'gemini2', 'gemini3', 'gemini4', 'gemini5', 'gemini6', 'rd1', 'rd2', 'rd3', 'rd4', 'rd5', 'rd6'];
+  gv: G_VOICES, defProv: 'rd1', novelProv: {} };
+/* جيميناي اتشال من المزوّدين المتاحين بقرار صاحب الموقع — المفاتيح متخزنة زي ما هي ومش بتتمسح. المتاح للاختيار: الرداد 1..6 */
+const PROVS = ['rd1', 'rd2', 'rd3', 'rd4', 'rd5', 'rd6'];
 const isGoogle = (p) => /^(gemini\d*|rd[1-6])$/.test(p);
-const normProv = (p) => (PROVS.includes(p) ? p : 'gemini');
+const normProv = (p) => (PROVS.includes(p) ? p : 'rd1');
 // حسابات جوجل (1..6): كل حساب له مفتاحه وإعداداته وطابوره. المفتاح من أسرار Cloudflare (GEMINI_API_KEY, _2.._6) أو متسجّل من لوحة الأدمن
 const GN = { gemini: '', gemini2: '_2', gemini3: '_3', gemini4: '_4', gemini5: '_5', gemini6: '_6', rd1: '_RD1', rd2: '_RD2', rd3: '_RD3', rd4: '_RD4', rd5: '_RD5', rd6: '_RD6' };
 const gemKey = (env, prov) => env['GEMINI_API_KEY' + (GN[prov] || '')];
@@ -393,7 +394,7 @@ async function getTtsConf(env) {
   const np = {}; Object.keys(x.novelProv || {}).slice(0, 2000).forEach((k) => { if (PROVS.includes(x.novelProv[k])) np[k] = x.novelProv[k]; });
   return { model: x.model || TTS_DEFAULT.model, legacyModel: x.legacyModel || TTS_DEFAULT.legacyModel, style: x.style || TTS_DEFAULT.style, gv,
     concurrency: n(x.concurrency, TTS_DEFAULT.concurrency, 1, 4), dailyMin: n(x.dailyMin, TTS_DEFAULT.dailyMin, 0, 100000), freeMin: n(x.freeMin, 0, 0, 100000), priceIn: n(x.priceIn, 0, 0, 1000), priceOut: n(x.priceOut, 0, 0, 1000),
-    defProv: PROVS.includes(x.defProv) ? x.defProv : 'gemini', novelProv: np, rd: normRd(x.rd), engine: x.engine === 'single' ? 'single' : 'mega', phon: x.phon !== false, hideListen: x.hideListen === true, listenAll: x.listenAll === true, rebalance: x.rebalance !== false, annModel: /^[A-Za-z0-9._-]{2,60}$/.test(String(x.annModel || '')) ? String(x.annModel) : 'gemini-2.5-flash', dict: String(x.dict || '').slice(0, 3000),
+    defProv: PROVS.includes(x.defProv) ? x.defProv : 'rd1', novelProv: np, rd: normRd(x.rd), engine: x.engine === 'single' ? 'single' : 'mega', phon: x.phon !== false, hideListen: x.hideListen === true, listenAll: x.listenAll === true, rebalance: x.rebalance !== false, annModel: /^[A-Za-z0-9._-]{2,60}$/.test(String(x.annModel || '')) ? String(x.annModel) : 'gemini-2.5-flash', dict: String(x.dict || '').slice(0, 3000),
     g2: { dailyMin: n((x.g2 || {}).dailyMin, 20, 0, 100000), freeMin: n((x.g2 || {}).freeMin, 0, 0, 100000), concurrency: n((x.g2 || {}).concurrency, 2, 1, 4) },
     g3: { dailyMin: n((x.g3 || {}).dailyMin, 20, 0, 100000), freeMin: n((x.g3 || {}).freeMin, 0, 0, 100000), concurrency: n((x.g3 || {}).concurrency, 2, 1, 4) },
     g4: { dailyMin: n((x.g4 || {}).dailyMin, 20, 0, 100000), freeMin: n((x.g4 || {}).freeMin, 0, 0, 100000), concurrency: n((x.g4 || {}).concurrency, 2, 1, 4) },
@@ -2480,7 +2481,7 @@ async function ttsBump(env, prov, cols) {
 }
 const stKey = (prov) => (prov === 'gemini' ? 'tts_state' : prov[0] === 'r' ? 'tts_state_r' + prov.slice(2) : 'tts_state_g' + prov.slice(6));
 const PNAME = { gemini: 'جوجل 1', gemini2: 'جوجل 2', gemini3: 'جوجل 3', gemini4: 'جوجل 4', gemini5: 'جوجل 5', gemini6: 'جوجل 6', rd1: 'الرداد 1', rd2: 'الرداد 2', rd3: 'الرداد 3', rd4: 'الرداد 4', rd5: 'الرداد 5', rd6: 'الرداد 6' };
-async function ttsAlertAdmins(env, title, text, prov = 'gemini') {
+async function ttsAlertAdmins(env, title, text, prov = 'rd1') {
   const key = stKey(prov), st = await getSetting(env, key), now = Date.now();
   if (st.alertAt && now - st.alertAt < 6 * 3600000) return;
   await setSetting(env, key, { ...st, alertAt: now });
@@ -3739,6 +3740,7 @@ async function route(request, env) {
       .bind(user.id, 'draft', now, now, n.title, n.author || user.name, n.genre, JSON.stringify(n.tags), n.synopsis, n.cover, n.extra).run();
     const id = r.meta.last_row_id;
     await env.DB.batch(chapterStmts(env, id, 'd', n.chapters));
+    await bumpNvVer(env);
     return json({ id });
   }
   if ((g = /^\/api\/my\/novels\/(\d+)$/.exec(path))) {
@@ -3773,6 +3775,7 @@ async function route(request, env) {
     if (!c) return fail('أضف فصل واحد على الأقل قبل الإرسال');
     if (user.role === 'admin') return await route(new Request(new URL('/api/admin/novels/' + id + '/approve', request.url), { method: 'POST', headers: request.headers, body: '{}' }), env);
     await env.DB.prepare("UPDATE novels SET status='pending',reject_reason='',updated_at=? WHERE id=?").bind(Date.now(), id).run();
+    await bumpNvVer(env);
     await notifyAdmins(env, user.name, '📚 رواية جديدة مستنية مراجعتك', row.d_title, 'pend');
     return json({ ok: true });
   }
@@ -3803,6 +3806,7 @@ async function route(request, env) {
       const st = [];
       parts.forEach((pt, i) => { if (!texts[i]) { failed.push(i); return; } st.push(env.DB.prepare("INSERT INTO chapters (novel_id,ver,idx,title,content,locked) VALUES (?,?,?,?,?,0)").bind(nid, 'd', idx++, str(pt.title, 200) || ('الفصل ' + idx), texts[i])); ok++; });
       if (st.length) await env.DB.batch(st);
+      if (ok) await bumpNvVer(env);
       return json({ ok, failed });
     }
   /* ----- الأدمن ----- */
@@ -3887,6 +3891,7 @@ async function route(request, env) {
         for (const row of b[t]) stmts.push(env.DB.prepare(q).bind(...c.map((k) => (row[k] === undefined || row[k] === null ? (k in dflt ? dflt[k] : null) : row[k]))));
       }
       for (let i = 0; i < stmts.length; i += 40) await env.DB.batch(stmts.slice(i, i + 40));
+      await bumpNvVer(env);
       return json({ ok: true, users: b.users.length, novels: b.novels.length, chapters: b.chapters.length });
     }
     if (path === '/api/admin/tts' && m === 'GET') { await ttsMigrate(env); return json(await ttsStats(env)); }
@@ -4476,7 +4481,7 @@ async function route(request, env) {
       const b = await body(request, 2000), conf = await getTtsConf(env); RD_CF = conf.rd || RD_DEF; const pr = rdPers(String(b.pid || 'kareem'));
       const SAM = { young_male: 'يا عم هو أنا قلتلك إيه؟ خلاص بقى، ماتقلقش، أنا هجيبه لحد عندك النهارده.', adult_male_dramatic: 'اسمعني كويس، اللي حصل مش هيعدي كده، وأنا مش هسكت.', elder_male: 'يا ابني الدنيا مش زي ما انت فاكر، والصبر ده حلو أوي.', adult_female: 'والله يا حبيبتي أنا مستنياكي من بدري، تعالي نقعد ونتكلم.', young_female: 'إيه ده بجد؟ مش مصدقة! تعالي بسرعة أحكيلك اللي حصل.', child: 'ماما، أنا جعان أوي، هو مفيش أكل؟', narrator_male: 'وفي تلك الليلة، هبّت الريح على المدينة، وكان كل شيء ينذر بما هو آتٍ.', narrator_female: 'وفي تلك الليلة، هبّت الريح على المدينة، وكان كل شيء ينذر بما هو آتٍ.' };
       const text = String(b.text || SAM[pr.a] || SAM.adult_male_dramatic).slice(0, 300), narr = /^narrator/.test(pr.a);
-      try { const sp = PROVS.find((x) => isGoogle(x) && gemKey(env, x)) || 'gemini', pcm = await rdSpeak(gemEnv(env, sp), { text, type: narr ? 'narration' : 'dialogue', emotionId: 'natural_dialogue' }, pr, { ...conf, rd: RD_CF }); return new Response(pcmToWav(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), 24000), { headers: { ...CORS, 'Content-Type': 'audio/wav', 'Cache-Control': 'no-store' } }); }
+      try { const sp = PROVS.find((x) => isGoogle(x) && gemKey(env, x)) || 'rd1', pcm = await rdSpeak(gemEnv(env, sp), { text, type: narr ? 'narration' : 'dialogue', emotionId: 'natural_dialogue' }, pr, { ...conf, rd: RD_CF }); return new Response(pcmToWav(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), 24000), { headers: { ...CORS, 'Content-Type': 'audio/wav', 'Cache-Control': 'no-store' } }); }
       catch (e) { return fail(e.detail || e.message || 'فشل', e.code || 502); }
     }
     if (path === '/api/admin/pubflow' && m === 'GET') return json({ conf: normPub(await getSetting(env, 'pubflow')), learn: await getSetting(env, 'rd_learn_stat') });
