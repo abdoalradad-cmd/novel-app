@@ -3821,6 +3821,7 @@ async function route(request, env) {
       if (url && !/^https?:\/\//i.test(url)) return fail('الرابط لازم يبدأ بـ http أو https');
       const next = { ...cur, appDownloadUrl: url, appVersion: ver, updated: Date.now() };
       await setSetting(env, 'site_pub', next);
+      await bumpNvVer(env);
       return json({ ok: true, site: next });
     }
     if (path === '/api/admin/pending' && m === 'GET') {
