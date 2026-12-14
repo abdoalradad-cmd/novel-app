@@ -210,6 +210,23 @@ const str = (v, max) => String(v == null ? '' : v).replace(/\r\n/g, '\n').slice(
 const GRADS = ['from-emerald-900 via-slate-950 to-black', 'from-slate-900 via-blue-950 to-slate-950', 'from-amber-950 via-stone-900 to-black', 'from-rose-950 via-slate-950 to-black', 'from-purple-950 via-slate-900 to-black'];
 const ICONS = ['fa-book', 'fa-flask-vial', 'fa-feather-pointed', 'fa-anchor', 'fa-hourglass-half', 'fa-key', 'fa-masks-theater'];
 function cleanUrl(u) { u = str(u, LIM.cover).trim(); return /^https:\/\/[^\s<>"']+$/i.test(u) ? u : ''; }
+
+/* ---------- صور الأغلفة وصور البروفايل على R2 (زي الصوت) ---------- */
+const IMG_CT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'image/avif': 'avif' };
+const imgExtOf = (ct) => IMG_CT[String(ct || '').trim().toLowerCase()] || '';
+const imgKeyOk = (k) => /^img\/[a-z0-9][a-z0-9-]{0,23}\/[A-Za-z0-9._-]{1,120}$/.test(k) && k.indexOf('..') < 0;
+// أحسن نسخة متاحة من الصورة القديمة قبل ما تتنقل على R2 (من غير أي إعادة ضغط)
+function imgBestSrc(u) {
+  const s = String(u || '').trim(); let m;
+  if ((m = /^https:\/\/res\.cloudinary\.com\/([^/]+)\/image\/upload\/(.+)$/i.exec(s))) {
+    const rest = m[2].split('/'); let i = 0;
+    while (i < rest.length - 1 && !/^v\d+$/i.test(rest[i])) i++; // نشيل التحويلات وناخد الأصل
+    return 'https://res.cloudinary.com/' + m[1] + '/image/upload/' + rest.slice(i).join('/');
+  }
+  if (/^https:\/\/lh3\.googleusercontent\.com\/d\/[A-Za-z0-9_-]{10,}$/.test(s)) return s + '=s0'; // المقاس الأصلي
+  if ((m = /^(https:\/\/img\.wattpad\.com\/cover\/\d+)-(\d+)(-[A-Za-z0-9]+\.(?:jpg|jpeg|png))$/i.exec(s))) return m[1] + '-512' + m[3]; // واتباد: 512 أكبر مقاس متاح
+  return s;
+}
 // جدولة الفصول: وقت النشر بالمللي ثانية (0 = ينزل علطول)
 const relOf = (v) => { v = Math.floor(+v); return Number.isFinite(v) && v > 1e12 && v < Date.now() + 400 * 86400000 ? v : 0; };
 function cleanNovel(b) {
@@ -3021,6 +3038,25 @@ async function route(request, env) {
 
   if (path === '/' || path === '/api') return json({ ok: true, name: 'RadPad API' });
 
+  /* ----- صور الأغلفة وصور البروفايل: مسار على R2 بيفتح الصورة مباشرة ----- */
+  if (path.indexOf('/img/') === 0 && (m === 'GET' || m === 'HEAD')) {
+    const key = path.slice(1);
+    if (!imgKeyOk(key)) return fail('مسار غير صحيح', 400);
+    if (env.TTS_BUCKET) {
+      const o = await env.TTS_BUCKET.get(key);
+      if (o) {
+        const h = new Headers(CORS);
+        h.set('Content-Type', (o.httpMetadata && o.httpMetadata.contentType) || 'image/jpeg');
+        h.set('Cache-Control', 'public, max-age=31536000, immutable');
+        h.set('ETag', o.httpEtag);
+        return new Response(m === 'HEAD' ? null : o.body, { status: 200, headers: h });
+      }
+    }
+    const mp = await getSetting(env, 'img_map'), alt = mp && mp[key]; // لو الملف مش موجود نرجّع الأصل بدل ما الصورة تختفي
+    if (alt && /^https:\/\//i.test(alt)) return new Response(null, { status: 302, headers: { ...CORS, Location: alt, 'Cache-Control': 'no-store' } });
+    return fail('الصورة مش موجودة', 404);
+  }
+
   /* ----- حسابات ----- */
   if (path === '/api/register' && m === 'POST') {
     if (await tooMany(env, 'reg:' + ip, 8, 3600000)) return fail('محاولات كتير، جرّب بعد شوية', 429);
@@ -3373,6 +3409,22 @@ async function route(request, env) {
   /* ----- كل ما بعد كده يحتاج تسجيل دخول ----- */
   const user = await authUser(env, request);
   if (!user) return fail(devMsgs.get(request) || 'سجّل الدخول الأول', 401);
+  /* ----- رفع صورة (غلاف/بروفايل/إثبات تحويل/خبر) على R2: بيرجّع رابط بيفتح الصورة مباشرة ----- */
+  if (path === '/api/img' && m === 'POST') {
+    if (!env.TTS_BUCKET) return fail('التخزين مش متفعّل', 503);
+    if (await tooMany(env, 'imgup:' + user.id, 150, 3600000)) return fail('رفعت صور كتير، جرّب بعد شوية', 429);
+    const ct = String(request.headers.get('content-type') || '').split(';')[0].trim().toLowerCase(), ext = imgExtOf(ct);
+    if (!ext) return fail('نوع الصورة غير مدعوم');
+    const buf = await request.arrayBuffer();
+    if (buf.byteLength < 200) return fail('الملف فاضي');
+    if (buf.byteLength > 5000000) return fail('الصورة كبيرة — أقصى حجم 5 ميجا');
+    const kind = str(url.searchParams.get('kind'), 20), kd = ['covers', 'avatars', 'proofs', 'news'].indexOf(kind) >= 0 ? kind : 'covers';
+    const rnd = crypto.getRandomValues(new Uint8Array(8)); let hx = ''; for (let i = 0; i < rnd.length; i++) hx += rnd[i].toString(16).padStart(2, '0');
+    const key = 'img/' + kd + '/' + (kd === 'avatars' ? 'u' + user.id + '-' : '') + Date.now().toString(36) + hx + '.' + ext;
+    await env.TTS_BUCKET.put(key, buf, { httpMetadata: { contentType: ct, cacheControl: 'public, max-age=31536000, immutable' } });
+    if (!(await env.TTS_BUCKET.head(key))) return fail('فشل تخزين الصورة — حاول تاني', 502);
+    return json({ ok: true, url: new URL(request.url).origin + '/' + key, key, size: buf.byteLength });
+  }
   if (path === '/api/logout' && m === 'POST') { const dv = devOf(request); if (dv) await env.DB.prepare('DELETE FROM sessions WHERE uid=? AND dev=?').bind(user.id, dv).run(); return json({ ok: true }); }
   if (path === '/api/devices' && m === 'GET') {
     const { results } = await env.DB.prepare('SELECT dev,seen,created FROM sessions WHERE uid=? AND seen>? ORDER BY seen DESC').bind(user.id, Date.now() - SESS_TTL).all(), cur = devOf(request);
@@ -3823,6 +3875,40 @@ async function route(request, env) {
       await setSetting(env, 'site_pub', next);
       await bumpNvVer(env);
       return json({ ok: true, site: next });
+    }
+    if (path === '/api/admin/img/migrate' && m === 'POST') { // نقل الأغلفة وصور البروفايل القديمة على R2 في دفعات صغيرة (الرابط القديم بيتسجّل للرجوع)
+      if (!env.TTS_BUCKET) return fail('التخزين مش متفعّل', 503);
+      const b = await body(request, 500).catch(() => ({}));
+      const lim = Math.max(1, Math.min(10, Math.floor(+b.limit || 4))), origin = new URL(request.url).origin;
+      const ours = (u) => String(u || '').indexOf(origin + '/img/') === 0;
+      const jobs = [];
+      const { results: us } = await env.DB.prepare("SELECT id,avatar FROM users WHERE avatar LIKE 'https://%' ORDER BY id").all();
+      for (const u of us) if (u.avatar && !ours(u.avatar)) jobs.push({ tb: 'users', id: u.id, col: 'avatar', url: u.avatar, key: 'img/avatars/u' + u.id + '.jpg' });
+      const { results: ns } = await env.DB.prepare('SELECT id,d_cover,l_cover FROM novels ORDER BY id').all();
+      for (const n of ns) {
+        if (n.l_cover && !ours(n.l_cover)) jobs.push({ tb: 'novels', id: n.id, col: 'l_cover', url: n.l_cover, key: 'img/covers/n' + n.id + '-l.jpg' });
+        if (n.d_cover && !ours(n.d_cover)) jobs.push({ tb: 'novels', id: n.id, col: 'd_cover', url: n.d_cover, key: 'img/covers/n' + n.id + '-d.jpg' });
+      }
+      const map = Object.assign({}, (await getSetting(env, 'img_map')) || {});
+      let moved = 0, bytes = 0; const failed = [];
+      for (const j of jobs.slice(0, lim)) {
+        try {
+          const r = await fetch(imgBestSrc(j.url), { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; RadPad/1.0)', Accept: 'image/*' }, cf: { cacheTtl: 86400 } });
+          if (!r.ok) throw new Error('المصدر رد ' + r.status);
+          const ct = String(r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+          if (ct.indexOf('image/') !== 0) throw new Error('المصدر مش صورة');
+          const buf = await r.arrayBuffer();
+          if (buf.byteLength < 200) throw new Error('الملف فاضي');
+          if (buf.byteLength > 6000000) throw new Error('الصورة كبيرة');
+          const key = j.key.replace(/\.jpg$/, '.' + (imgExtOf(ct) || 'jpg'));
+          await env.TTS_BUCKET.put(key, buf, { httpMetadata: { contentType: ct, cacheControl: 'public, max-age=31536000, immutable' } });
+          if (!(await env.TTS_BUCKET.head(key))) throw new Error('التخزين مرجّعش الملف');
+          await env.DB.prepare('UPDATE ' + j.tb + ' SET ' + j.col + '=? WHERE id=?').bind(origin + '/' + key, j.id).run();
+          map[key] = j.url; moved++; bytes += buf.byteLength;
+        } catch (e) { failed.push({ tb: j.tb, id: j.id, col: j.col, err: String((e && e.message) || e) }); }
+      }
+      if (moved) { await setSetting(env, 'img_map', map); await bumpNvVer(env); }
+      return json({ ok: true, total: jobs.length, moved, bytes, failed, remaining: Math.max(0, jobs.length - moved) });
     }
     if (path === '/api/admin/pending' && m === 'GET') {
       const { results } = await env.DB.prepare("SELECT n.*,u.name AS owner,u.email AS owner_email FROM novels n JOIN users u ON u.id=n.user_id WHERE n.status='pending' ORDER BY n.updated_at ASC").all();
