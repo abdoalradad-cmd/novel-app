@@ -101,6 +101,17 @@ let migrated = false;
 const SCHEMA_V = 3;
 async function ensureSchema(env) {
   if (migrated) return;
+  /* بذرة عدّاد «من البداية»: بنسجّل معرّفات الأجهزة اللي في visits مرة واحدة (للتكرار بس، من غير أي بيانات حساب)
+     وبنحفظ أول يوم اتسجلت فيه الزيارات كإعداد صغير، قبل ما التنظيف اليومي يمسح الأيام القديمة */
+  try {
+    const sd = await env.DB.prepare("SELECT v FROM settings WHERE k='sd_seed'").first();
+    if (!sd) {
+      await env.DB.prepare("INSERT OR IGNORE INTO seen_dev (dev) SELECT DISTINCT dev FROM visits").run();
+      const f = await env.DB.prepare('SELECT MIN(day) AS d FROM visits').first();
+      if (f && f.d) await setSetting(env, 'sd_first', f.d);
+      await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('sd_seed','1') ON CONFLICT(k) DO UPDATE SET v='1'").run();
+    }
+  } catch (e) {}
   try { const r = await env.DB.prepare("SELECT v FROM settings WHERE k='schema_v'").first(); if (r && r.v && JSON.parse(r.v).v === SCHEMA_V) { migrated = true; return; } } catch (e) {}
   const need = [['novels', 'd_extra'], ['novels', 'l_extra'], ['chapters', 'locked'], ['users', 'premium_until'], ['users', 'avatar'], ['users', 'bio'], ['users', 'links'], ['novels', 'hidden'], ['users', 'payout'], ['users', 'points'], ['users', 'last_ip'], ['users', 'last_seen'], ['users', 'wallet']];
   for (const [t, c] of need) {
@@ -129,6 +140,7 @@ async function ensureSchema(env) {
     'CREATE INDEX IF NOT EXISTS idx_presence_seen ON presence(seen)',
     'CREATE TABLE IF NOT EXISTS gone_sent (uid INTEGER PRIMARY KEY, lvl INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0, ts INTEGER NOT NULL DEFAULT 0)',
     'CREATE TABLE IF NOT EXISTS visits (day TEXT NOT NULL, dev TEXT NOT NULL, uid INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, dev))',
+    'CREATE TABLE IF NOT EXISTS seen_dev (dev TEXT PRIMARY KEY)',
     "CREATE TABLE IF NOT EXISTS bcast (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS contact (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS news (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', img TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL DEFAULT 0)",
@@ -3357,6 +3369,7 @@ async function route(request, env) {
       await env.DB.batch([
         env.DB.prepare('INSERT INTO presence (dev,uid,ip,seen) VALUES (?,?,?,?) ON CONFLICT(dev) DO UPDATE SET uid=excluded.uid,ip=excluded.ip,seen=excluded.seen').bind(dev, uid, ipv, now),
         env.DB.prepare('INSERT INTO visits (day,dev,uid) VALUES (?,?,?) ON CONFLICT(day,dev) DO UPDATE SET uid=CASE WHEN excluded.uid>0 THEN excluded.uid ELSE visits.uid END').bind(dayKey(now), dev, uid),
+        env.DB.prepare('INSERT OR IGNORE INTO seen_dev (dev) VALUES (?)').bind(dev),
         ...(uid ? [env.DB.prepare('UPDATE users SET last_ip=?,last_seen=? WHERE id=?').bind(ipv, now, uid)] : [])]);
     } catch (e) {}
     return json({ ok: true });
@@ -4760,8 +4773,12 @@ async function route(request, env) {
         online: await cnt('SELECT COUNT(*) AS n FROM presence WHERE seen>?', on), onlineUsers: await cnt('SELECT COUNT(*) AS n FROM presence WHERE seen>? AND uid>0', on),
         day: await cnt('SELECT COUNT(*) AS n FROM visits WHERE day=?', d0), dayUsers: await cnt('SELECT COUNT(*) AS n FROM visits WHERE day=? AND uid>0', d0),
         week: await cnt('SELECT COUNT(DISTINCT dev) AS n FROM visits WHERE day>=?', d7), weekUsers: await cnt('SELECT COUNT(DISTINCT uid) AS n FROM visits WHERE day>=? AND uid>0', d7),
-        month: await cnt('SELECT COUNT(DISTINCT dev) AS n FROM visits WHERE day>=?', d30), monthUsers: await cnt('SELECT COUNT(DISTINCT uid) AS n FROM visits WHERE day>=? AND uid>0', d30), since: 0 };
+        month: await cnt('SELECT COUNT(DISTINCT dev) AS n FROM visits WHERE day>=?', d30), monthUsers: await cnt('SELECT COUNT(DISTINCT uid) AS n FROM visits WHERE day>=? AND uid>0', d30), since: 0,
+        /* الإجمالي من البداية: عدد الأجهزة المسجّلة في seen_dev (معرّفات للتكرار بس) + عدد الحسابات */
+        total: await cnt('SELECT COUNT(*) AS n FROM seen_dev'), accounts: await cnt('SELECT COUNT(*) AS n FROM users'), totalSince: '', firstAccount: 0 };
       const f = await env.DB.prepare('SELECT MIN(day) AS d FROM visits').first(); out.since = f && f.d || '';
+      const sf = await getSetting(env, 'sd_first'); out.totalSince = sf || out.since || '';
+      const fa = await env.DB.prepare('SELECT MIN(created_at) AS t FROM users').first(); out.firstAccount = (fa && fa.t) || 0;
       return json(out);
     }
     if (path === '/api/admin/users' && m === 'GET') {
