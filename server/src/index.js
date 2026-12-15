@@ -3194,12 +3194,14 @@ async function route(request, env) {
     const holdMs = Math.min(25000, Math.max(5000, Math.floor((+url.searchParams.get('t') || 25) * 1000)));
     const stepMs = 2000;
     const t0 = Date.now();
+    let reads = 0;
     for (;;) {
       const lr = await env.DB.prepare("SELECT v FROM settings WHERE k='nvver'").first();
+      reads++;
       const v = (lr && lr.v) ? String(lr.v) : '0';
-      if (!want || v !== want) return json({ v: v, c: want ? 1 : 0 }, 200, { 'Cache-Control': 'no-store' });
+      if (!want || v !== want) return json({ v: v, c: want ? 1 : 0, n: reads }, 200, { 'Cache-Control': 'no-store' });
       const left = holdMs - (Date.now() - t0);
-      if (left <= 0) return json({ v: v, c: 0 }, 200, { 'Cache-Control': 'no-store' });
+      if (left <= 0) return json({ v: v, c: 0, n: reads }, 200, { 'Cache-Control': 'no-store' });
       await new Promise((res) => setTimeout(res, Math.min(stepMs, left)));
     }
   }
