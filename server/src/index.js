@@ -178,11 +178,12 @@ async function ensureSchema(env) {
      وبنحفظ أول يوم اتسجلت فيه الزيارات كإعداد صغير، قبل ما التنظيف اليومي يمسح الأيام القديمة */
   try {
     const sd = await env.DB.prepare("SELECT v FROM settings WHERE k='sd_seed'").first();
-    if (!sd) {
+    let sdv = null; try { sdv = sd ? JSON.parse(sd.v) : null; } catch (e) {}
+    if (!(sdv && typeof sdv === 'object' && sdv.d)) {
       await env.DB.prepare("INSERT OR IGNORE INTO seen_dev (dev) SELECT DISTINCT dev FROM visits").run();
       const f = await env.DB.prepare('SELECT MIN(day) AS d FROM visits').first();
-      if (f && f.d) await setSetting(env, 'sd_first', f.d);
-      await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('sd_seed','1') ON CONFLICT(k) DO UPDATE SET v='1'").run();
+      const d = (f && f.d) || '';
+      await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('sd_seed',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(JSON.stringify({ d: d })).run();
     }
   } catch (e) {}
 
@@ -4779,7 +4780,12 @@ async function route(request, env) {
       const f = await env.DB.prepare('SELECT MIN(day) AS d FROM visits').first(); out.since = f && f.d || '';
       /* الإجمالي من البداية: عدد الأجهزة المسجّلة في seen_dev (معرّفات للتكرار بس) + عدد الحسابات.
          لو الجدول لسه مااتعملش لأي سبب، باقي الأرقام بتفضل شغالة عادي. */
-      try { out.total = await cnt('SELECT COUNT(*) AS n FROM seen_dev'); const sf = await getSetting(env, 'sd_first'); out.totalSince = sf || out.since || ''; } catch (e) { out.total = null; }
+      try {
+        out.total = await cnt('SELECT COUNT(*) AS n FROM seen_dev');
+        const sd = await getSetting(env, 'sd_seed');
+        const d = (sd && typeof sd === 'object' && typeof sd.d === 'string' && sd.d) ? sd.d : '';
+        out.totalSince = d || out.since || '';
+      } catch (e) { out.total = null; }
       try { out.accounts = await cnt('SELECT COUNT(*) AS n FROM users'); const fa = await env.DB.prepare('SELECT MIN(created_at) AS t FROM users').first(); out.firstAccount = (fa && fa.t) || 0; } catch (e) { out.accounts = null; }
       return json(out);
     }
