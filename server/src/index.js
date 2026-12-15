@@ -98,20 +98,9 @@ const userOut = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, 
 
 /* ---------- ترقية القاعدة تلقائيًا (للقواعد القديمة) ---------- */
 let migrated = false;
-const SCHEMA_V = 3;
+const SCHEMA_V = 4;
 async function ensureSchema(env) {
   if (migrated) return;
-  /* بذرة عدّاد «من البداية»: بنسجّل معرّفات الأجهزة اللي في visits مرة واحدة (للتكرار بس، من غير أي بيانات حساب)
-     وبنحفظ أول يوم اتسجلت فيه الزيارات كإعداد صغير، قبل ما التنظيف اليومي يمسح الأيام القديمة */
-  try {
-    const sd = await env.DB.prepare("SELECT v FROM settings WHERE k='sd_seed'").first();
-    if (!sd) {
-      await env.DB.prepare("INSERT OR IGNORE INTO seen_dev (dev) SELECT DISTINCT dev FROM visits").run();
-      const f = await env.DB.prepare('SELECT MIN(day) AS d FROM visits').first();
-      if (f && f.d) await setSetting(env, 'sd_first', f.d);
-      await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('sd_seed','1') ON CONFLICT(k) DO UPDATE SET v='1'").run();
-    }
-  } catch (e) {}
   try { const r = await env.DB.prepare("SELECT v FROM settings WHERE k='schema_v'").first(); if (r && r.v && JSON.parse(r.v).v === SCHEMA_V) { migrated = true; return; } } catch (e) {}
   const need = [['novels', 'd_extra'], ['novels', 'l_extra'], ['chapters', 'locked'], ['users', 'premium_until'], ['users', 'avatar'], ['users', 'bio'], ['users', 'links'], ['novels', 'hidden'], ['users', 'payout'], ['users', 'points'], ['users', 'last_ip'], ['users', 'last_seen'], ['users', 'wallet']];
   for (const [t, c] of need) {
@@ -185,6 +174,18 @@ async function ensureSchema(env) {
     try { await env.DB.prepare('SELECT ' + c + ' FROM news LIMIT 1').first(); } catch (e) { try { await env.DB.prepare('ALTER TABLE news ADD COLUMN ' + c + ' ' + d).run(); } catch (e2) {} }
   }
   try { await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('schema_v',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(JSON.stringify({ v: SCHEMA_V })).run(); } catch (e) {}
+  /* بذرة عدّاد «من البداية»: بنسجّل معرّفات الأجهزة اللي في visits مرة واحدة (للتكرار بس، من غير أي بيانات حساب)
+     وبنحفظ أول يوم اتسجلت فيه الزيارات كإعداد صغير، قبل ما التنظيف اليومي يمسح الأيام القديمة */
+  try {
+    const sd = await env.DB.prepare("SELECT v FROM settings WHERE k='sd_seed'").first();
+    if (!sd) {
+      await env.DB.prepare("INSERT OR IGNORE INTO seen_dev (dev) SELECT DISTINCT dev FROM visits").run();
+      const f = await env.DB.prepare('SELECT MIN(day) AS d FROM visits').first();
+      if (f && f.d) await setSetting(env, 'sd_first', f.d);
+      await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('sd_seed','1') ON CONFLICT(k) DO UPDATE SET v='1'").run();
+    }
+  } catch (e) {}
+
   migrated = true;
 }
 
@@ -4774,11 +4775,12 @@ async function route(request, env) {
         day: await cnt('SELECT COUNT(*) AS n FROM visits WHERE day=?', d0), dayUsers: await cnt('SELECT COUNT(*) AS n FROM visits WHERE day=? AND uid>0', d0),
         week: await cnt('SELECT COUNT(DISTINCT dev) AS n FROM visits WHERE day>=?', d7), weekUsers: await cnt('SELECT COUNT(DISTINCT uid) AS n FROM visits WHERE day>=? AND uid>0', d7),
         month: await cnt('SELECT COUNT(DISTINCT dev) AS n FROM visits WHERE day>=?', d30), monthUsers: await cnt('SELECT COUNT(DISTINCT uid) AS n FROM visits WHERE day>=? AND uid>0', d30), since: 0,
-        /* الإجمالي من البداية: عدد الأجهزة المسجّلة في seen_dev (معرّفات للتكرار بس) + عدد الحسابات */
-        total: await cnt('SELECT COUNT(*) AS n FROM seen_dev'), accounts: await cnt('SELECT COUNT(*) AS n FROM users'), totalSince: '', firstAccount: 0 };
+        total: null, accounts: null, totalSince: '', firstAccount: 0 };
       const f = await env.DB.prepare('SELECT MIN(day) AS d FROM visits').first(); out.since = f && f.d || '';
-      const sf = await getSetting(env, 'sd_first'); out.totalSince = sf || out.since || '';
-      const fa = await env.DB.prepare('SELECT MIN(created_at) AS t FROM users').first(); out.firstAccount = (fa && fa.t) || 0;
+      /* الإجمالي من البداية: عدد الأجهزة المسجّلة في seen_dev (معرّفات للتكرار بس) + عدد الحسابات.
+         لو الجدول لسه مااتعملش لأي سبب، باقي الأرقام بتفضل شغالة عادي. */
+      try { out.total = await cnt('SELECT COUNT(*) AS n FROM seen_dev'); const sf = await getSetting(env, 'sd_first'); out.totalSince = sf || out.since || ''; } catch (e) { out.total = null; }
+      try { out.accounts = await cnt('SELECT COUNT(*) AS n FROM users'); const fa = await env.DB.prepare('SELECT MIN(created_at) AS t FROM users').first(); out.firstAccount = (fa && fa.t) || 0; } catch (e) { out.accounts = null; }
       return json(out);
     }
     if (path === '/api/admin/users' && m === 'GET') {
