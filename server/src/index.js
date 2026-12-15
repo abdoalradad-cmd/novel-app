@@ -2785,6 +2785,7 @@ async function releasesTick(env) { // من الـ Cron: فصل مجدول حان
   for (const r of results) {
     const rel = extraOf(r.l_extra).rel; let hit = -1; rel.forEach((v, i) => { if (v > last && v <= now && i > hit) hit = i; });
     if (hit < 0) continue;
+    bumpNvVer(env); // فصل مجدول حان ميعاده => الصفحات المفتوحة تعرف فورًا
     await env.DB.prepare('INSERT INTO events (author_id,kind,novel_id,title,ts) VALUES (?,?,?,?,?)').bind(r.user_id, 'chapter', r.id, r.l_title, now).run();
     if (env.FCM_SA) { const c = await env.DB.prepare("SELECT title FROM chapters WHERE novel_id=? AND ver='l' AND idx=?").bind(r.id, hit).first(); await sendPush(env, 'فصل جديد من ' + r.name, '«' + r.l_title + '»' + (c ? ' — ' + c.title : ''), '', r.role === 'admin' ? 'all' : 'a_' + r.user_id, 'u' + r.id + '#' + hit); }
   }
@@ -3184,6 +3185,25 @@ async function route(request, env) {
     return json({ v: v }, 200, { 'Cache-Control': 'no-store', ETag: et });
   }
 
+  /* ---------- البث الحي: طلب واحد بيفضل معلّق لحد ما رقم التغيير يتغيّر ----------
+     الصفحة بتفتح الطلب مرة واحدة وبتعيد فتحه أول ما يرد، فبدل ٢٠ طلب في الدقيقة
+     بيبقى طلب واحد كل ٢٥ ثانية وهو معلّق. الرقم هو نفسه nvver اللي بيتزوّد مع أي
+     نشر أو تعديل أو تعليق أو تصويت. */
+  if (path === '/api/live' && m === 'GET') {
+    const want = String(url.searchParams.get('v') || '');
+    const holdMs = Math.min(25000, Math.max(5000, Math.floor((+url.searchParams.get('t') || 25) * 1000)));
+    const stepMs = 2000;
+    const t0 = Date.now();
+    for (;;) {
+      const lr = await env.DB.prepare("SELECT v FROM settings WHERE k='nvver'").first();
+      const v = (lr && lr.v) ? String(lr.v) : '0';
+      if (!want || v !== want) return json({ v: v, c: want ? 1 : 0 }, 200, { 'Cache-Control': 'no-store' });
+      const left = holdMs - (Date.now() - t0);
+      if (left <= 0) return json({ v: v, c: 0 }, 200, { 'Cache-Control': 'no-store' });
+      await new Promise((res) => setTimeout(res, Math.min(stepMs, left)));
+    }
+  }
+
   if (path === '/api/novels' && m === 'GET') {
     const { results } = await env.DB.prepare(
       `SELECT n.id,n.user_id,n.l_title,n.l_author,n.l_genre,n.l_tags,n.l_synopsis,n.l_cover,n.l_extra,n.published_at,u.name AS owner
@@ -3495,7 +3515,7 @@ async function route(request, env) {
     }
     const r = await env.DB.prepare("INSERT INTO pcomments (nid,ch,para,uid,name,avatar,kind,text,emoji,reply_to,fp,status,ts) VALUES (?,?,?,?,?,?,'c',?,'',?,?,'ok',?)")
       .bind(nid, ch, para, user.id, str(user.name, 40) || 'قارئ', str(user.avatar, 400), text, replyTo, str(b.fp, 40), Date.now()).run();
-    await fbSignal(env, 'live/comments/' + nid + '__' + ch);
+    await fbSignal(env, 'live/comments/' + nid + '__' + ch); bumpNvVer(env);
     return json({ ok: true, id: r.meta.last_row_id });
   }
   if (path === '/api/pc/react' && m === 'POST') {
@@ -3504,10 +3524,10 @@ async function route(request, env) {
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(nid)) return fail('رواية غير صحيحة');
     if (!['like', 'love', 'laugh', 'wow', 'sad', 'fire'].includes(emoji)) return fail('إيموجي غير صحيح');
     const ex = await env.DB.prepare("SELECT id FROM pcomments WHERE nid=? AND ch=? AND para=? AND uid=? AND kind='e' AND emoji=? AND status='ok'").bind(nid, ch, para, user.id, emoji).first();
-    if (ex) { await env.DB.prepare("UPDATE pcomments SET status='del' WHERE id=?").bind(ex.id).run(); await fbSignal(env, 'live/comments/' + nid + '__' + ch); return json({ ok: true, on: false }); }
+    if (ex) { await env.DB.prepare("UPDATE pcomments SET status='del' WHERE id=?").bind(ex.id).run(); await fbSignal(env, 'live/comments/' + nid + '__' + ch); bumpNvVer(env); return json({ ok: true, on: false }); }
     await env.DB.prepare("INSERT INTO pcomments (nid,ch,para,uid,name,avatar,kind,text,emoji,reply_to,fp,status,ts) VALUES (?,?,?,?,?,?,'e','',?,0,'','ok',?)")
       .bind(nid, ch, para, user.id, str(user.name, 40) || 'قارئ', str(user.avatar, 400), emoji, Date.now()).run();
-    await fbSignal(env, 'live/comments/' + nid + '__' + ch);
+    await fbSignal(env, 'live/comments/' + nid + '__' + ch); bumpNvVer(env);
     return json({ ok: true, on: true });
   }
   if (path === '/api/pc/del' && m === 'POST') {
@@ -3516,7 +3536,7 @@ async function route(request, env) {
     if (!row) return fail('مش موجود', 404);
     if (row.uid !== user.id && user.role !== 'admin') return fail('مش تعليقك', 403);
     await env.DB.prepare("UPDATE pcomments SET status='del' WHERE id=?").bind(id).run();
-    await fbSignal(env, 'live/comments/' + row.nid + '__' + row.ch);
+    await fbSignal(env, 'live/comments/' + row.nid + '__' + row.ch); bumpNvVer(env);
     return json({ ok: true });
   }
 
