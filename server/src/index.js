@@ -3295,17 +3295,17 @@ async function route(request, env) {
     return json({ ok: true });
   }
   if (path === '/api/authors' && m === 'GET') {
-    const { results: us } = await env.DB.prepare("SELECT id,name,role,avatar,bio,links,created_at,points FROM users WHERE id=(SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1) OR id IN (SELECT user_id FROM novels WHERE is_live=1 AND hidden=0) ORDER BY id").all();
+    const { results: us } = await env.DB.prepare("SELECT id,name,role,avatar,bio,links,created_at,points,wallet FROM users WHERE id=(SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1) OR id IN (SELECT user_id FROM novels WHERE is_live=1 AND hidden=0) ORDER BY id").all();
     const OWN = await ownerId(env);
     const total = (await env.DB.prepare('SELECT COUNT(*) AS n FROM users').first()).n;
     const { results: fc } = await env.DB.prepare('SELECT author_id, COUNT(*) AS n FROM follows GROUP BY author_id').all();
     const fm = {}; for (const r of fc) fm[r.author_id] = r.n;
-    return json({ authors: us.map((u) => ({ id: u.id, name: u.name, avatar: u.avatar, bio: u.bio, links: linksOf(u.links), isAdmin: u.id === OWN, joinedAt: u.created_at, points: u.points || 0, followers: u.id === OWN ? Math.max(0, total - 1) : (fm[u.id] || 0) })) }, 200, { 'Cache-Control': 'public, max-age=30' });
+    return json({ authors: us.map((u) => ({ id: u.id, name: u.name, avatar: u.avatar, bio: u.bio, links: linksOf(u.links), isAdmin: u.id === OWN, joinedAt: u.created_at, points: u.wallet || 0, wallet: u.wallet || 0, followers: u.id === OWN ? Math.max(0, total - 1) : (fm[u.id] || 0) })) }, 200, { 'Cache-Control': 'public, max-age=30' });
   }
   if ((g = /^\/api\/authors\/(\d+|admin)$/.exec(path)) && m === 'GET') {
     let aid;
     if (g[1] === 'admin') { const a = await env.DB.prepare("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").first(); if (!a) return fail('غير موجود', 404); aid = a.id; } else aid = +g[1];
-    const a = await env.DB.prepare('SELECT id,name,role,avatar,bio,links,created_at,points FROM users WHERE id=?').bind(aid).first();
+    const a = await env.DB.prepare('SELECT id,name,role,avatar,bio,links,created_at,points,wallet FROM users WHERE id=?').bind(aid).first();
     if (!a) return fail('الكاتب غير موجود', 404);
     const isAdm = a.role === 'admin' && (await ownerId(env)) === a.id;
     const followers = isAdm ? Math.max(0, (await env.DB.prepare('SELECT COUNT(*) AS n FROM users').first()).n - 1) : (await env.DB.prepare('SELECT COUNT(*) AS n FROM follows WHERE author_id=?').bind(aid).first()).n;
@@ -3313,7 +3313,7 @@ async function route(request, env) {
     let me = null, following = false;
     if (request.headers.get('Authorization')) { me = await authUser(env, request); }
     if (me) following = isAdm ? me.id !== aid : !!(await env.DB.prepare('SELECT 1 FROM follows WHERE follower_id=? AND author_id=?').bind(me.id, aid).first());
-    return json({ author: { id: a.id, name: a.name, bio: a.bio, links: linksOf(a.links), avatar: a.avatar, isAdmin: isAdm, joinedAt: a.created_at, points: a.points || 0, followers, following, self: !!(me && me.id === aid),
+    return json({ author: { id: a.id, name: a.name, bio: a.bio, links: linksOf(a.links), avatar: a.avatar, isAdmin: isAdm, joinedAt: a.created_at, points: a.wallet || 0, wallet: a.wallet || 0, followers, following, self: !!(me && me.id === aid),
       novels: results.map((r) => { const x = extraOf(r.l_extra); return { id: r.id, title: r.l_title, author: r.l_author || a.name, genre: r.l_genre, cover: r.l_cover, grad: x.grad, icon: x.icon, locked: !!(x.lockAll && x.password), publishedAt: r.published_at }; }) } }, 200, { 'Cache-Control': 'private, no-store' });
   }
   if (path === '/api/site' && m === 'GET') {
@@ -3583,7 +3583,7 @@ async function route(request, env) {
     return json({ ok: true, on: true });
   }
   if (path === '/api/me/alerts' && m === 'GET') { const { results } = await env.DB.prepare('SELECT nid,ch,rel FROM ch_alerts WHERE uid=? AND sent=0 ORDER BY rel LIMIT 200').bind(user.id).all(); return json({ alerts: results.map((a) => ({ novel: a.nid, chapter: a.ch, release: a.rel })) }); }
-  if (path === '/api/me/points' && m === 'GET') { const r0 = await env.DB.prepare('SELECT points,wallet FROM users WHERE id=?').bind(user.id).first() || {}; const cf = await cmtConf(env), td = await env.DB.prepare("SELECT COUNT(*) AS n FROM wal_log WHERE uid=? AND day=? AND kind IN ('vote','comment')").bind(user.id, cairoDay()).first(), mu = await walMult(env, user.id); const sk = await env.DB.prepare('SELECT last,cur FROM streaks WHERE uid=?').bind(user.id).first(), sc0 = await streakConf(env); return json({ points: r0.points || 0, wallet: r0.wallet || 0, mult: mu, earn: { per: WAL_PT * mu, max: WAL_DAY, today: (td && td.n) || 0 }, streak: { on: sc0.on, days: sc0.days, pts: sc0.pts * mu, cur: sk ? sk.cur : 0, today: !!(sk && sk.last === cairoDay()) }, cmt: { perCh: cf.perCh, perDay: cf.perDay, today: (td && td.n) || 0, pts: cf.pts } }); }
+  if (path === '/api/me/points' && m === 'GET') { const r0 = await env.DB.prepare('SELECT points,wallet FROM users WHERE id=?').bind(user.id).first() || {}; const cf = await cmtConf(env), wc = await walConf(env), td = await env.DB.prepare("SELECT COUNT(*) AS n FROM wal_log WHERE uid=? AND day=? AND kind IN ('vote','comment')").bind(user.id, cairoDay()).first(), mu = await walMult(env, user.id); const sk = await env.DB.prepare('SELECT last,cur FROM streaks WHERE uid=?').bind(user.id).first(), sc0 = await streakConf(env); return json({ points: r0.points || 0, wallet: r0.wallet || 0, mult: mu, earn: { per: Math.round(wc.vote * mu * 100) / 100, vote: Math.round(wc.vote * mu * 100) / 100, comment: Math.round(wc.comment * mu * 100) / 100, max: wc.perDay, today: (td && td.n) || 0 }, streak: { on: sc0.on, days: sc0.days, pts: sc0.pts * mu, cur: sk ? sk.cur : 0, today: !!(sk && sk.last === cairoDay()) }, cmt: { perCh: cf.perCh, perDay: cf.perDay, today: (td && td.n) || 0, pts: cf.pts } }); }
   if (path === '/api/cmt/gate' && m === 'POST') {
     const b = await body(request, 3000), cf = await cmtConf(env), nid = str(b.novel, 60), ch = Number.isInteger(+b.chapter) ? Math.max(-1, Math.min(9999, +b.chapter)) : -1, text = str(b.text, 1000).trim();
     if (!/^[A-Za-z0-9_-]{1,60}$/.test(nid)) return fail('رواية غير صحيحة');
