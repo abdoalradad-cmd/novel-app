@@ -3030,7 +3030,7 @@ async function maintenanceDue(env, ms) {
 }
 
 /* ---------- كاش الحافة: endpoints عامة بتتقرا كتير (ثواني قليلة) ---------- */
-const EDGE_TTL = { '/api/novels': 60, '/api/novels/ver': 5, '/api/site-covers': 300, '/api/trending': 300, '/api/authors': 300, '/api/reads': 120, '/api/tts/ready': 300, '/api/premium-info': 300, '/api/bcast': 30, '/api/news': 120, '/api/fans': 120 };
+const EDGE_TTL = { '/api/reads/chapters': 60, '/api/novels': 60, '/api/novels/ver': 5, '/api/site-covers': 300, '/api/trending': 300, '/api/authors': 300, '/api/reads': 120, '/api/tts/ready': 300, '/api/premium-info': 300, '/api/bcast': 30, '/api/news': 120, '/api/fans': 120 };
 
 /* ---------- الراوتر ---------- */
 export default {
