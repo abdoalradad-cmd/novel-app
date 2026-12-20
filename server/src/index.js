@@ -2706,17 +2706,21 @@ async function pubAfterApprove(env, r, id, kind, newCnt, oldCnt) { // بعد م�
   }
   if (cf.autoq) await pubAutoQueue(env, r, nid);
 }
-async function ttsDoneNotify(env, ch, auGiven) { // فصل اتحوّل لصوت: إشعار للكاتب + للمتابعين
+async function ttsDoneNotify(env, ch, auGiven, opts) { // فصل اتحوّل لصوت: إشعار للكاتب + للمتابعين
   const cf = normPub(await getSetting(env, 'pubflow')); if (!cf.notify) return 'off';
   let au = auGiven || null;
   if (!au && /^u\d+$/.test(ch.nid)) au = await env.DB.prepare('SELECT u.id,u.name,u.role FROM novels n JOIN users u ON u.id=n.user_id WHERE n.id=?').bind(+ch.nid.slice(1)).first();
   if (!au) { const { results } = await env.DB.prepare('SELECT n.l_extra,n.d_extra,u.id,u.name,u.role FROM novels n JOIN users u ON u.id=n.user_id WHERE n.l_extra LIKE ? OR n.d_extra LIKE ?').bind('%' + ch.nid + '%', '%' + ch.nid + '%').all(); au = results.find((x) => extraOf(x.l_extra).siteId === ch.nid || extraOf(x.d_extra).siteId === ch.nid) || null; }
   const cn = ch.ctitle || 'فصل ' + (ch.idx + 1), nt = ch.ntitle || 'روايتك';
   if (!au) { await notifyAdmins(env, '', 'الفصل اتحوّل لصوت 🎧', '«' + nt + '» — ' + cn + ' بقى ينفع تسمعه دلوقتي.', 'tts' + ch.nid + '#' + ch.idx); return 'admins'; }
-  const ref = 'tts' + ch.nid + '#' + ch.idx;
-  if (await env.DB.prepare('SELECT 1 AS x FROM notes WHERE uid=? AND novel_ref=?').bind(au.id, ref).first()) return 'dup';
-  await notifyUser(env, au.id, 'الفصل اتحوّل لصوت 🎧', '«' + nt + '» — ' + cn + ' بقى ينفع تسمعه دلوقتي.', ref);
-  if (cf.followers && env.FCM_SA) await sendPush(env, '🎧 فصل جديد بالصوت من ' + au.name, '«' + nt + '» — ' + cn + ' بقى متاح للاستماع.', '', 'a_' + au.id, ch.nid + '#' + ch.idx);
+  const ref = 'tts' + ch.nid + '#' + ch.idx + '#' + ch.id; // المرجع بهوية التسجيل نفسه: فصل جديد بنفس الترتيب مش إعادة للقديم
+  if (!(opts && opts.force) && await env.DB.prepare('SELECT 1 AS x FROM notes WHERE uid=? AND novel_ref=?').bind(au.id, ref).first()) return 'dup';
+  const det = (opts && opts.detail) || null;
+  if (det) { det.author_push = ''; det.followers_push = ''; det.followers_on = !!cf.followers; }
+  const ttl = 'الفصل اتحوّل لصوت 🎧', txt = '«' + nt + '» — ' + cn + ' بقى ينفع تسمعه دلوقتي.';
+  await env.DB.prepare('INSERT INTO notes (uid,kind,novel_ref,who,title,text,ts) VALUES (?,?,?,?,?,?,?)').bind(au.id, 'payment', ref, 'RadPad', ttl, txt, Date.now()).run();
+  if (env.FCM_SA) { try { const nm = await sendPush(env, ttl, txt, '', 'u_' + au.id, ref); if (det) det.author_push = nm || 'ok'; } catch (e) { if (det) det.author_push = 'err:' + String(e && e.message || e).slice(0, 160); } }
+  if (cf.followers && env.FCM_SA) { try { const nm2 = await sendPush(env, '🎧 فصل جديد بالصوت من ' + au.name, '«' + nt + '» — ' + cn + ' بقى متاح للاستماع.', '', 'a_' + au.id, ch.nid + '#' + ch.idx); if (det) det.followers_push = nm2 || 'ok'; } catch (e) { if (det) det.followers_push = 'err:' + String(e && e.message || e).slice(0, 160); } }
   return 'sent';
 }
 async function ttsStats(env) {
@@ -3015,6 +3019,8 @@ async function sendPush(env, title, text, link, topic, ref) {
   const msg = { message: { topic: topic || 'all', notification: { title: title || 'RadPad', body: text || '' }, data: { url: link || '', ref: ref || '' }, android: { priority: 'HIGH', notification: { channel_id: 'radpad_alerts', sound: 'default' } } } };
   const r = await fetch('https://fcm.googleapis.com/v1/projects/' + sa.project_id + '/messages:send', { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(msg) });
   if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error('رفض Firebase الإرسال: ' + ((j.error && j.error.message) || r.status)); }
+  const jd = await r.json().catch(() => ({}));
+  return jd.name || 'ok';
 }
 
 /* بوابة صيانة: التنظيف وإعادة التوزيع مرة كل 10 دقايق بدل كل دقيقة (توفير قراءات) */
@@ -4468,6 +4474,28 @@ async function route(request, env) {
       await env.DB.prepare("UPDATE tts_ch SET status='queued',attempts=0,retry_at=0,err='' WHERE status='failed'" + (pv ? ' AND prov=?' : '')).bind(...(pv ? [pv] : [])).run();
       for (const p of (pv ? [pv] : PROVS)) await setSetting(env, stKey(p), { ...(await getSetting(env, stKey(p))), pausedUntil: 0 });
       return json({ ok: true, ...(await ttsStats(env)) });
+    }
+    if (path === '/api/admin/tts/renotify' && m === 'POST') { // إعادة إشعار «الفصل اتحوّل لصوت» لمرجع واحد صراحةً: يمسح ملاحظة الجرس لنفس المرجع، يصفّر صف الإشعار، ثم يعيد المحاولة مرة واحدة ويرجّع تفاصيل الإرسال
+      const b = await body(request, 600).catch(() => ({}));
+      const nid = str(b.nid, 80), ix = parseInt(b.idx, 10);
+      if (!nid || !Number.isInteger(ix) || ix < 0) return fail('حدد الرواية والفصل');
+      const ch = await env.DB.prepare('SELECT id,nid,idx,ntitle,ctitle,status FROM tts_ch WHERE nid=? AND idx=?').bind(nid, ix).first();
+      if (!ch) return fail('الفصل مش في الطابور', 404);
+      if (ch.status !== 'done') return fail('الفصل مش جاهز بالصوت لسه', 409);
+      let au = null;
+      if (/^u\d+$/.test(nid)) au = await env.DB.prepare('SELECT u.id,u.name,u.role FROM novels n JOIN users u ON u.id=n.user_id WHERE n.id=?').bind(+nid.slice(1)).first();
+      if (!au) { const { results } = await env.DB.prepare('SELECT n.l_extra,n.d_extra,u.id,u.name,u.role FROM novels n JOIN users u ON u.id=n.user_id WHERE n.l_extra LIKE ? OR n.d_extra LIKE ?').bind('%' + nid + '%', '%' + nid + '%').all(); au = results.find((x) => extraOf(x.l_extra).siteId === nid || extraOf(x.d_extra).siteId === nid) || null; }
+      if (!au) return fail('تعذّر تحديد كاتب الرواية', 409);
+      const ref = 'tts' + nid + '#' + ix + '#' + ch.id;
+      await env.DB.prepare('DELETE FROM notes WHERE uid=? AND novel_ref=?').bind(au.id, ref).run();
+      await env.DB.prepare("INSERT OR REPLACE INTO tts_notify_gen (nid,idx,ch_id,ts,res) VALUES (?,?,?,?,'')").bind(nid, ix, ch.id, Date.now()).run();
+      const detail = {};
+      let res = 'unknown';
+      try { res = (await ttsDoneNotify(env, ch, au, { force: true, detail })) || 'unknown'; }
+      catch (e) { res = 'err:' + String(e && e.message || e).slice(0, 160); }
+      await env.DB.prepare('UPDATE tts_notify_gen SET res=? WHERE nid=? AND idx=? AND ch_id=?').bind(String(res), nid, ix, ch.id).run();
+      const row = await env.DB.prepare('SELECT res FROM tts_notify_gen WHERE nid=? AND idx=? AND ch_id=?').bind(nid, ix, ch.id).first();
+      return json({ ok: true, nid, idx: ix, ch_id: ch.id, ref, notify: res, notify_row: row ? row.res : '', ...detail });
     }
     if (path === '/api/admin/tts/run' && m === 'POST') { const b = await body(request, 300).catch(() => ({})), r = await ttsStep(env, { force: true, prov: normProv(b.prov) }); return json({ ok: true, step: r, ...(await ttsStats(env)) }); }
     // تجربة الصوت بنص فيه راوي وراجل وست وطفل (بالمزوّد المطلوب)
