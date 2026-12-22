@@ -3519,7 +3519,7 @@ async function route(request, env) {
   }
   if (path === '/api/logout' && m === 'POST') { const dv = devOf(request); if (dv) await env.DB.prepare('DELETE FROM sessions WHERE uid=? AND dev=?').bind(user.id, dv).run(); return json({ ok: true }); }
   if (path === '/api/devices' && m === 'GET') {
-    const { results } = await env.DB.prepare('SELECT dev,seen,created FROM sessions WHERE uid=? AND seen>? ORDER BY seen DESC').bind(user.id, Date.now() - SESS_TTL).all(), cur = devOf(request);
+    const { results } = await env.DB.prepare('SELECT dev,seen,created FROM sessions WHERE uid=? AND seen>? ORDER BY seen DESC').bind(user.id, Date.now() - LIVE_MS).all(), cur = devOf(request);
     return json({ limit: user.role === 'admin' ? 0 : (isPremium(user) ? 3 : 1), devices: results.map((d) => ({ id: d.dev, seen: d.seen, created: d.created, current: d.dev === cur })) });
   }
   if (path === '/api/devices/remove' && m === 'POST') { const b = await body(request, 300), id = str(b.id, 64); await env.DB.prepare('DELETE FROM sessions WHERE uid=? AND dev=?').bind(user.id, id).run(); return json({ ok: true }); }
