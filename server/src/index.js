@@ -206,7 +206,9 @@ async function hasUnlock(env, request, nid) {
     if (u) {
       if (u.role === 'admin') return true;
       if (await env.DB.prepare('SELECT 1 AS x FROM novels WHERE id=? AND user_id=?').bind(nid, u.id).first()) return true;
-      if (await env.DB.prepare('SELECT 1 AS x FROM purchases WHERE user_id=? AND nid=?').bind(u.id, 'u' + nid).first()) return true;
+      const keys = ['u' + nid, String(nid)];
+      try { const nr = await env.DB.prepare('SELECT l_extra FROM novels WHERE id=?').bind(nid).first(); const sid = nr ? (extraOf(nr.l_extra).siteId || '') : ''; if (sid) keys.push(sid); } catch (e) {}
+      for (const k of keys) { if (await env.DB.prepare('SELECT 1 AS x FROM purchases WHERE user_id=? AND nid=?').bind(u.id, k).first()) return true; }
     }
   }
   return false;
@@ -3232,7 +3234,7 @@ async function route(request, env) {
     return json({ novels: results.map((r) => {
       const x = extraOf(r.l_extra);
       return { id: r.id, siteId: x.siteId || '', title: r.l_title, subtitle: x.subtitle, author: r.l_author || r.owner, genre: r.l_genre, tags: parseTags(r.l_tags),
-        synopsis: r.l_synopsis, cover: r.l_cover, novelStatus: x.novelStatus, promoUrl: x.promoUrl, pdfUrl: x.pdfUrl, grad: x.grad, icon: x.icon, allowSharing: x.allowSharing, paper: !!x.paper, price: x.price, oldPrice: x.oldPrice, locked: !!(x.lockAll && x.password), pdfLocked: !!(x.password && x.lockPdf && (x.lockAll || chapLocked[r.id])),
+        synopsis: r.l_synopsis, cover: r.l_cover, novelStatus: x.novelStatus, promoUrl: x.promoUrl, pdfUrl: (x.pdfUrl && !(x.lockPdf !== false && (x.lockAll || chapLocked[r.id]))) ? x.pdfUrl : '', grad: x.grad, icon: x.icon, allowSharing: x.allowSharing, paper: !!x.paper, price: x.price, oldPrice: x.oldPrice, locked: !!x.lockAll, pdfLocked: !!(x.pdfUrl && x.lockPdf !== false && (x.lockAll || chapLocked[r.id])),
         publishedAt: r.published_at, owner: r.owner, uid: r.user_id, chapters: (byNovel[r.id] || []).map((c, i) => (x.rel[i] ? { ...c, release: x.rel[i] } : c)) };
     }) }, 200, { 'Cache-Control': 'public, max-age=60' });
   }
@@ -3252,19 +3254,32 @@ async function route(request, env) {
     const c = await env.DB.prepare(`SELECT title,content,locked FROM chapters WHERE novel_id=? AND ver='l' AND idx=?`).bind(+g[1], +g[2]).first();
     if (!c) return fail('الفصل غير موجود', 404);
     const x = extraOf(n.l_extra);
-    if (x.password && (x.lockAll || c.locked) && !(await hasUnlock(env, request, +g[1]))) return fail('الفصل مقفول — اكتب الباسورد', 403);
+    const gate = !!(x.lockAll || c.locked);
+    if (gate && !(await hasUnlock(env, request, +g[1]))) return fail('الفصل مقفول — لازم تشتري الرواية الأول', 403);
     const relAt = x.rel[+g[2]] || 0; if (relAt > Date.now()) return json({ error: 'الفصل ده لسه ما نزلش', sched: relAt }, 403);
-    const locked = !!(x.password && (x.lockAll || c.locked));
+    const locked = gate;
     return json({ title: c.title, content: c.content }, 200, { 'Cache-Control': locked ? 'private, no-store' : 'public, max-age=300' });
+  }
+  if ((g = /^\/api\/novels\/(\d+)\/pdf$/.exec(path)) && m === 'GET') {
+    const n = await env.DB.prepare('SELECT l_extra FROM novels WHERE id=? AND is_live=1 AND hidden=0').bind(+g[1]).first();
+    if (!n) return fail('الرواية غير موجودة', 404);
+    const x = extraOf(n.l_extra);
+    const { results: cs } = await env.DB.prepare("SELECT locked FROM chapters WHERE novel_id=? AND ver='l'").bind(+g[1]).all();
+    const anyLocked = cs.some((c) => c.locked);
+    if (!x.pdfUrl) return fail('مفيش ملف PDF للرواية دي', 404);
+    const gated = !!(x.lockPdf !== false && (x.lockAll || anyLocked));
+    if (gated && !(await hasUnlock(env, request, +g[1]))) return fail('الملف مقفول — لازم تشتري الرواية الأول', 403);
+    return json({ url: x.pdfUrl }, 200, { 'Cache-Control': 'private, no-store' });
   }
   if ((g = /^\/api\/novels\/(\d+)\/full$/.exec(path)) && m === 'GET') {
     const n = await env.DB.prepare('SELECT l_extra FROM novels WHERE id=? AND is_live=1 AND hidden=0').bind(+g[1]).first();
     if (!n) return fail('الرواية غير موجودة', 404);
     const x = extraOf(n.l_extra);
-    const open = !x.password || await hasUnlock(env, request, +g[1]);
+    const open = await hasUnlock(env, request, +g[1]);
     const { results } = await env.DB.prepare("SELECT title,content,locked FROM chapters WHERE novel_id=? AND ver='l' ORDER BY idx").bind(+g[1]).all();
     const nowT = Date.now(); const chapters = results.map((c, i) => { const rel = x.rel[i] || 0, sched = rel > nowT; const o = (!sched && (open || !(x.lockAll || c.locked))) ? { title: c.title, content: c.content } : { title: c.title, content: '', locked: true }; if (rel) o.release = rel; return o; });
-    return json({ chapters }, 200, { 'Cache-Control': x.password ? 'private, no-store' : 'public, max-age=300' });
+    const anyGate = !!(x.lockAll || (x.rel && results.some((c, i) => c.locked || (x.rel[i] || 0) > Date.now())));
+    return json({ chapters }, 200, { 'Cache-Control': anyGate ? 'private, no-store' : 'public, max-age=300' });
   }
 
   if (path === '/api/trending' && m === 'GET') { // الرائجة: مجموع التصويت + التعليقات لكل رواية (مخزّنة 5 دقايق في الذاكرة لتقليل القراءات)
