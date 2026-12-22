@@ -67,17 +67,18 @@ async function readToken(env, token) {
   } catch (e) { return null; }
 }
 /* ----- حد الأجهزة: المجاني جهاز واحد، البريميوم 3، الأدمن مفتوح. الجهاز بيبعت X-Device ----- */
-const SESS_TTL = 10 * 86400000, MAX_DEV_ACCTS = 2, devMsgs = new WeakMap();
+const SESS_TTL = 10 * 86400000, LIVE_MS = 210000, MAX_DEV_ACCTS = 2, devMsgs = new WeakMap();
 const devOf = (request) => { const d = request.headers.get('X-Device') || ''; return /^[A-Za-z0-9_-]{8,64}$/.test(d) ? d : ''; };
 const devBlockMsg = (u) => ((u.role === 'admin' || (u.premium_until || 0) > Date.now()) ? 'لا يمكنك الدخول، الحساب قيد التسجيل على 3 أجهزة' : 'لا يمكنك الدخول، الحساب قيد التسجيل على جهاز آخر');
 async function devEnter(env, u, dev) { // true = مسموح
   if (!dev) return true;
   const now = Date.now(), ex = await env.DB.prepare('SELECT seen FROM sessions WHERE uid=? AND dev=?').bind(u.id, dev).first();
-  if (ex) { if (now - ex.seen > 600000) await env.DB.prepare('UPDATE sessions SET seen=? WHERE uid=? AND dev=?').bind(now, u.id, dev).run(); return true; }
+  if (ex) { if (now - ex.seen > 60000) await env.DB.prepare('UPDATE sessions SET seen=? WHERE uid=? AND dev=?').bind(now, u.id, dev).run(); return true; }
   if (u.role !== 'admin') {
     const lim = (u.premium_until || 0) > now ? 3 : 1;
-    const c = (await env.DB.prepare('SELECT COUNT(*) AS n FROM sessions WHERE uid=? AND seen>?').bind(u.id, now - SESS_TTL).first()).n;
+    const c = (await env.DB.prepare('SELECT COUNT(*) AS n FROM sessions WHERE uid=? AND seen>?').bind(u.id, now - LIVE_MS).first()).n;
     if (c >= lim) return false;
+    await env.DB.prepare('DELETE FROM sessions WHERE uid=? AND seen<=?').bind(u.id, now - LIVE_MS).run();
   }
   await env.DB.prepare('INSERT OR REPLACE INTO sessions (uid,dev,seen,created) VALUES (?,?,?,?)').bind(u.id, dev, now, now).run(); return true;
 }
