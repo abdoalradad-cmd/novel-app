@@ -99,15 +99,15 @@ const userOut = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, 
 
 /* ---------- ترقية القاعدة تلقائيًا (للقواعد القديمة) ---------- */
 let migrated = false;
-const SCHEMA_V = 4;
+const SCHEMA_V = 5;
 async function ensureSchema(env) {
   if (migrated) return;
   try { const r = await env.DB.prepare("SELECT v FROM settings WHERE k='schema_v'").first(); if (r && r.v && JSON.parse(r.v).v === SCHEMA_V) { migrated = true; return; } } catch (e) {}
-  const need = [['novels', 'd_extra'], ['novels', 'l_extra'], ['chapters', 'locked'], ['users', 'premium_until'], ['users', 'avatar'], ['users', 'bio'], ['users', 'links'], ['novels', 'hidden'], ['users', 'payout'], ['users', 'points'], ['users', 'last_ip'], ['users', 'last_seen'], ['users', 'wallet']];
+  const need = [['novels', 'd_extra'], ['novels', 'l_extra'], ['chapters', 'locked'], ['users', 'premium_until'], ['users', 'avatar'], ['users', 'bio'], ['users', 'links'], ['novels', 'hidden'], ['users', 'payout'], ['users', 'points'], ['users', 'last_ip'], ['users', 'last_seen'], ['users', 'wallet'], ['chapters', 'enc']];
   for (const [t, c] of need) {
     try { await env.DB.prepare(`SELECT ${c} FROM ${t} LIMIT 1`).first(); }
     catch (e) {
-      const def = c === 'last_seen' ? 'INTEGER NOT NULL DEFAULT 0' : c === 'last_ip' ? "TEXT NOT NULL DEFAULT ''" : (c === 'points' || c === 'wallet') ? 'REAL NOT NULL DEFAULT 0' : (c === 'locked' || c === 'premium_until' || c === 'hidden') ? 'INTEGER NOT NULL DEFAULT 0' : (c === 'avatar' || c === 'bio' || c === 'payout') ? "TEXT NOT NULL DEFAULT ''" : "TEXT NOT NULL DEFAULT '{}'";
+      const def = c === 'enc' ? "TEXT NOT NULL DEFAULT ''" : c === 'last_seen' ? 'INTEGER NOT NULL DEFAULT 0' : c === 'last_ip' ? "TEXT NOT NULL DEFAULT ''" : (c === 'points' || c === 'wallet') ? 'REAL NOT NULL DEFAULT 0' : (c === 'locked' || c === 'premium_until' || c === 'hidden') ? 'INTEGER NOT NULL DEFAULT 0' : (c === 'avatar' || c === 'bio' || c === 'payout') ? "TEXT NOT NULL DEFAULT ''" : "TEXT NOT NULL DEFAULT '{}'";
       await env.DB.prepare(`ALTER TABLE ${t} ADD COLUMN ${c} ${def}`).run();
     }
   }
@@ -167,6 +167,8 @@ async function ensureSchema(env) {
     "CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, nid TEXT NOT NULL, ntitle TEXT NOT NULL DEFAULT '', author_id INTEGER NOT NULL DEFAULT 0, price REAL NOT NULL DEFAULT 0, share REAL NOT NULL DEFAULT 0, method TEXT NOT NULL DEFAULT '', sender TEXT NOT NULL DEFAULT '', proof TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', reason TEXT NOT NULL DEFAULT '', paid_out INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, decided_at INTEGER NOT NULL DEFAULT 0)",
     'CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, created_at)',
     'CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at)',
+    'CREATE TABLE IF NOT EXISTS grants (id INTEGER PRIMARY KEY AUTOINCREMENT, novel_id TEXT NOT NULL, chap INTEGER NOT NULL DEFAULT -1, user_id INTEGER NOT NULL, by INTEGER NOT NULL, ts INTEGER NOT NULL, exp INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT \'\')',
+    'CREATE INDEX IF NOT EXISTS idx_grants_user ON grants(user_id, novel_id)',
     'CREATE TABLE IF NOT EXISTS tts_usage (day TEXT PRIMARY KEY, reqs INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0, chars INTEGER NOT NULL DEFAULT 0, secs REAL NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0, fails INTEGER NOT NULL DEFAULT 0, limited INTEGER NOT NULL DEFAULT 0)']) await env.DB.prepare(q).run();
   try { await env.DB.prepare('SELECT fmt FROM tts_ch LIMIT 1').first(); } catch (e) { try { await env.DB.prepare("ALTER TABLE tts_ch ADD COLUMN fmt TEXT NOT NULL DEFAULT 'wav'").run(); } catch (e2) {} }
   for (const [c, d] of [['fmt', "TEXT NOT NULL DEFAULT 'wav'"], ['mp3_meta', "TEXT NOT NULL DEFAULT ''"]]) { try { await env.DB.prepare('SELECT ' + c + ' FROM tts_gen_stage LIMIT 1').first(); } catch (e) { try { await env.DB.prepare('ALTER TABLE tts_gen_stage ADD COLUMN ' + c + ' ' + d).run(); } catch (e2) {} } } // جيل مجهّز بصيغة MP3: fmt + mp3_meta (kbps + مدد الأجزاء)
@@ -198,6 +200,35 @@ async function makeUnlock(env, nid) {
   const sig = await crypto.subtle.sign('HMAC', await getKey(env), enc.encode(body));
   return `${body}.${b64u(sig)}`;
 }
+/* ---------- تشفير نص الفصول المقفولة على السيرفر (مفتاح لكل رواية، مش بيطلع لأي رد) ---------- */
+const b64e = (buf) => { const u = new Uint8Array(buf); let s = ''; for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192)); return btoa(s); };
+const b64d = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+async function nkFor(env, nid) {
+  const k = 'nk:' + nid, row = await env.DB.prepare('SELECT v FROM settings WHERE k=?').bind(k).first();
+  if (row && row.v) { try { const o = JSON.parse(row.v); if (o && o.k) return crypto.subtle.importKey('raw', b64d(o.k), 'AES-GCM', false, ['encrypt', 'decrypt']); } catch (e) {} }
+  const raw = crypto.getRandomValues(new Uint8Array(32));
+  await env.DB.prepare('INSERT INTO settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind(k, JSON.stringify({ k: b64e(raw), t: Date.now() })).run();
+  return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+async function encText(env, nid, text) {
+  const key = await nkFor(env, nid), iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(String(text || '')));
+  return 'g1:' + b64e(iv) + ':' + b64e(ct);
+}
+async function decText(env, nid, blob) {
+  try { const parts = String(blob || '').split(':'); if (parts[0] !== 'g1' || parts.length !== 3) return null;
+    const key = await nkFor(env, nid); const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64d(parts[1]) }, key, b64d(parts[2]));
+    return new TextDecoder().decode(pt); } catch (e) { return null; }
+}
+/* نص الفصل الحقيقي: لو مشفّر بيفك على السيرفر، وإلا بيرجع النص العادي (الفصول القديمة) */
+const chapBody = async (env, nid, row) => (row && row.enc) ? ((await decText(env, nid, row.enc)) || '') : String((row && row.content) || '');
+async function cryptNovel(env, nid) {
+  const { results } = await env.DB.prepare("SELECT idx,content,enc FROM chapters WHERE novel_id=? AND ver='l' AND locked=1").bind(nid).all();
+  let n = 0;
+  for (const c of results) { if (c.enc || !c.content) continue; await env.DB.prepare("UPDATE chapters SET enc=?, content='' WHERE novel_id=? AND ver='l' AND idx=?").bind(await encText(env, nid, c.content), nid, c.idx).run(); n++; }
+  return n;
+}
+const grantKeys = async (env, nid) => { const keys = ['u' + nid, String(nid)]; try { const nr = await env.DB.prepare('SELECT l_extra FROM novels WHERE id=?').bind(nid).first(); const sid = nr ? (extraOf(nr.l_extra).siteId || '') : ''; if (sid) keys.push(sid); } catch (e) {} return keys; };
 async function hasUnlock(env, request, nid) {
   const t = request.headers.get('X-Unlock');
   if (t) { const p = await readToken(env, t); if (p && p.n === nid) return true; }
@@ -209,8 +240,21 @@ async function hasUnlock(env, request, nid) {
       const keys = ['u' + nid, String(nid)];
       try { const nr = await env.DB.prepare('SELECT l_extra FROM novels WHERE id=?').bind(nid).first(); const sid = nr ? (extraOf(nr.l_extra).siteId || '') : ''; if (sid) keys.push(sid); } catch (e) {}
       for (const k of keys) { if (await env.DB.prepare('SELECT 1 AS x FROM purchases WHERE user_id=? AND nid=?').bind(u.id, k).first()) return true; }
+      const gk = await grantKeys(env, nid);
+      for (const k of gk) { if (await env.DB.prepare('SELECT 1 AS x FROM grants WHERE user_id=? AND novel_id=? AND chap=-1 AND (exp=0 OR exp>?)').bind(u.id, k, Date.now()).first()) return true; }
     }
   }
+  return false;
+}
+
+/* تصريح فصل واحد بالذات (إذن من الإدارة على فصل معيّن) */
+async function hasChapUnlock(env, request, nid, idx) {
+  if (await hasUnlock(env, request, nid)) return true;
+  if (!request.headers.get('Authorization')) return false;
+  const u = await authUser(env, request); if (!u) return false;
+  if (u.role === 'admin') return true;
+  const keys = await grantKeys(env, nid);
+  for (const k of keys) { if (await env.DB.prepare('SELECT 1 AS x FROM grants WHERE user_id=? AND novel_id=? AND (chap=-1 OR chap=?) AND (exp=0 OR exp>?)').bind(u.id, k, idx, Date.now()).first()) return true; }
   return false;
 }
 
@@ -3251,14 +3295,14 @@ async function route(request, env) {
   if ((g = /^\/api\/novels\/(\d+)\/chapters\/(\d+)$/.exec(path)) && m === 'GET') {
     const n = await env.DB.prepare('SELECT l_extra FROM novels WHERE id=? AND is_live=1 AND hidden=0').bind(+g[1]).first();
     if (!n) return fail('الفصل غير موجود', 404);
-    const c = await env.DB.prepare(`SELECT title,content,locked FROM chapters WHERE novel_id=? AND ver='l' AND idx=?`).bind(+g[1], +g[2]).first();
+    const c = await env.DB.prepare(`SELECT title,content,locked,enc FROM chapters WHERE novel_id=? AND ver='l' AND idx=?`).bind(+g[1], +g[2]).first();
     if (!c) return fail('الفصل غير موجود', 404);
     const x = extraOf(n.l_extra);
     const gate = !!(x.lockAll || c.locked);
-    if (gate && !(await hasUnlock(env, request, +g[1]))) return fail('الفصل مقفول — لازم تشتري الرواية الأول', 403);
+    if (gate && !(await hasChapUnlock(env, request, +g[1], +g[2]))) return fail('الفصل مقفول — لازم تشتري الرواية الأول', 403);
     const relAt = x.rel[+g[2]] || 0; if (relAt > Date.now()) return json({ error: 'الفصل ده لسه ما نزلش', sched: relAt }, 403);
     const locked = gate;
-    return json({ title: c.title, content: c.content }, 200, { 'Cache-Control': locked ? 'private, no-store' : 'public, max-age=300' });
+    return json({ title: c.title, content: await chapBody(env, +g[1], c) }, 200, { 'Cache-Control': locked ? 'private, no-store' : 'public, max-age=300' });
   }
   if ((g = /^\/api\/novels\/(\d+)\/pdf$/.exec(path)) && m === 'GET') {
     const n = await env.DB.prepare('SELECT l_extra FROM novels WHERE id=? AND is_live=1 AND hidden=0').bind(+g[1]).first();
@@ -3276,8 +3320,13 @@ async function route(request, env) {
     if (!n) return fail('الرواية غير موجودة', 404);
     const x = extraOf(n.l_extra);
     const open = await hasUnlock(env, request, +g[1]);
-    const { results } = await env.DB.prepare("SELECT title,content,locked FROM chapters WHERE novel_id=? AND ver='l' ORDER BY idx").bind(+g[1]).all();
-    const nowT = Date.now(); const chapters = results.map((c, i) => { const rel = x.rel[i] || 0, sched = rel > nowT; const o = (!sched && (open || !(x.lockAll || c.locked))) ? { title: c.title, content: c.content } : { title: c.title, content: '', locked: true }; if (rel) o.release = rel; return o; });
+    const { results } = await env.DB.prepare("SELECT title,content,locked,enc FROM chapters WHERE novel_id=? AND ver='l' ORDER BY idx").bind(+g[1]).all();
+    const nowT = Date.now(); const chapters = [];
+    for (let i = 0; i < results.length; i++) { const c = results[i]; const rel = x.rel[i] || 0, sched = rel > nowT;
+      let ok = !sched && (open || !(x.lockAll || c.locked));
+      if (!ok && !sched && c.locked) ok = await hasChapUnlock(env, request, +g[1], i);
+      const o = ok ? { title: c.title, content: await chapBody(env, +g[1], c) } : { title: c.title, content: '', locked: true };
+      if (rel) o.release = rel; chapters.push(o); }
     const anyGate = !!(x.lockAll || (x.rel && results.some((c, i) => c.locked || (x.rel[i] || 0) > Date.now())));
     return json({ chapters }, 200, { 'Cache-Control': anyGate ? 'private, no-store' : 'public, max-age=300' });
   }
@@ -3977,6 +4026,35 @@ async function route(request, env) {
   if (path.startsWith('/api/admin/')) {
     if (user.role !== 'admin') return fail('للأدمن فقط', 403);
     if (path === '/api/admin/site' && m === 'GET') { const st = (await getSetting(env, 'site_pub')) || {}; return json({ site: st }); }
+    if (path === '/api/admin/grants' && m === 'GET') {
+      const nid = new URL(request.url).searchParams.get('novelId') || '';
+      const sql = 'SELECT g.id,g.novel_id,g.chap,g.user_id,g.by,g.ts,g.exp,g.note,u.email,u.name FROM grants g LEFT JOIN users u ON u.id=g.user_id ';
+      const { results } = nid ? await env.DB.prepare(sql + 'WHERE g.novel_id=? ORDER BY g.ts DESC LIMIT 200').bind(nid).all() : await env.DB.prepare(sql + 'ORDER BY g.ts DESC LIMIT 200').all();
+      return json({ grants: results });
+    }
+    if (path === '/api/admin/grant' && m === 'POST') {
+      const b = await body(request, 4000), nid = String(b.novelId || '').trim();
+      const chap = Number.isInteger(+b.chap) ? Math.max(-1, Math.min(9999, +b.chap)) : -1;
+      let uid = +b.userId || 0;
+      if (!uid && b.email) { const u = await env.DB.prepare('SELECT id FROM users WHERE lower(email)=lower(?)').bind(String(b.email).trim()).first(); if (u) uid = u.id; }
+      if (!nid || !uid) return fail('محتاج الرواية والقارئ (إيميل أو رقم حساب)');
+      if (!(await env.DB.prepare('SELECT 1 AS x FROM novels WHERE id=?').bind(nid).first())) return fail('الرواية غير موجودة', 404);
+      const exp = +b.exp || 0, note = str(b.note || '', 200), now = Date.now();
+      await env.DB.prepare('INSERT INTO grants (novel_id,chap,user_id,by,ts,exp,note) VALUES (?,?,?,?,?,?,?)').bind(nid, chap, uid, user.id, now, exp, note).run();
+      try { await env.DB.prepare('INSERT INTO notes (uid,kind,novel_ref,who,title,text,ts) VALUES (?,?,?,?,?,?,?)').bind(uid, 'grant', nid, 'RadPad', 'اتفتحلك الوصول', (chap < 0 ? 'الرواية كلها' : 'فصل رقم ' + (chap + 1)) + ' اتفتح لك من الإدارة', now).run(); } catch (e) {}
+      return json({ ok: true, novelId: nid, userId: uid, chap });
+    }
+    if (path === '/api/admin/revoke-grant' && m === 'POST') {
+      const b = await body(request, 2000), gid = +b.id; if (!gid) return fail('معرّف الإذن غير صحيح');
+      await env.DB.prepare('DELETE FROM grants WHERE id=?').bind(gid).run(); return json({ ok: true });
+    }
+    if (path === '/api/admin/crypt' && m === 'POST') {
+      const b = await body(request, 2000); let ids = [];
+      if (b.novelId) ids = [String(b.novelId)];
+      else ids = (await env.DB.prepare("SELECT DISTINCT novel_id FROM chapters WHERE ver='l' AND locked=1 AND enc='' AND content!=''").all()).results.map((r) => String(r.novel_id));
+      let done = 0; for (const id of ids) done += await cryptNovel(env, id);
+      return json({ novels: ids.length, chapters: done });
+    }
     if (path === '/api/admin/site' && m === 'POST') {
       const b = await body(request, 4000), cur = (await getSetting(env, 'site_pub')) || {};
       const url = String(b.appDownloadUrl || '').trim().slice(0, 500), ver = String(b.appVersion || '').trim().slice(0, 20);
@@ -4040,6 +4118,7 @@ async function route(request, env) {
         env.DB.prepare('UPDATE novels SET l_title=d_title,l_author=d_author,l_genre=d_genre,l_tags=d_tags,l_synopsis=d_synopsis,l_cover=d_cover,l_extra=d_extra,is_live=1,status=?,reject_reason=?,published_at=COALESCE(published_at,?),updated_at=? WHERE id=?').bind('approved', '', now, now, id),
         env.DB.prepare("DELETE FROM chapters WHERE novel_id=? AND ver='l'").bind(id),
         env.DB.prepare("INSERT INTO chapters (novel_id,ver,idx,title,content,locked) SELECT novel_id,'l',idx,title,content,locked FROM chapters WHERE novel_id=? AND ver='d'").bind(id)]);
+      try { await cryptNovel(env, id); } catch (e) {}
       await bumpNvVer(env);
       try { if (extraOf(r.d_extra).siteId) await applyServerVault(env); } catch (e) {}
       try {
@@ -4390,7 +4469,7 @@ async function route(request, env) {
       }
       if (ranges.length !== bufs.length || ranges[0][0] !== 0 || ranges[ranges.length - 1][1] !== chars || ranges.some((x) => !(x[1] > x[0]) || x[1] > chars)) return fail('تعذّر تقسيم نص الفصل على الأجزاء', 500);
       const now = Date.now();
-      let srcNow = ''; try { const nn = /^u\d+$/.test(nid) ? +nid.slice(1) : 0; const ch0 = nn ? await env.DB.prepare("SELECT title,content FROM chapters WHERE novel_id=? AND ver='l' AND idx=?").bind(nn, ix).first() : null; if (ch0) srcNow = await hexOf(enc.encode(String(ch0.title || '') + '\n' + String(ch0.content || ''))); } catch (e) {}
+      let srcNow = ''; try { const nn = /^u\d+$/.test(nid) ? +nid.slice(1) : 0; const ch0 = nn ? await env.DB.prepare("SELECT title,content,enc FROM chapters WHERE novel_id=? AND ver='l' AND idx=?").bind(nn, ix).first() : null; if (ch0) ch0.content = await chapBody(env, nn, ch0); if (ch0) srcNow = await hexOf(enc.encode(String(ch0.title || '') + '\n' + String(ch0.content || ''))); } catch (e) {}
       const up = await env.DB.prepare("UPDATE tts_ch SET parts=?, nparts=?, done=?, secs=?, fmt=?, src=?, status='done', owner='', lock_until=0, retry_at=0, err='', updated=? WHERE id=? AND nid=? AND idx=? AND updated=?").bind(JSON.stringify(ranges), bufs.length, bufs.length, secs, ext, srcNow, now, cur.id, nid, ix, cur.updated).run();
       if (!(up && up.meta && up.meta.changes)) return fail('الفصل اتغيّر أثناء الرفع — أعد المحاولة', 409);
       await env.DB.prepare("INSERT OR IGNORE INTO tts_notify_gen (nid,idx,ch_id,ts,res) VALUES (?,?,?,?,'')").bind(nid, ix, cur.id, now).run();
@@ -4399,7 +4478,8 @@ async function route(request, env) {
     if (path === '/api/admin/tts/missing' && m === 'GET') {
       await ensureTtsSrc(env);
       const { results: nv } = await env.DB.prepare("SELECT id,l_title,l_extra FROM novels WHERE is_live=1 AND hidden=0 ORDER BY published_at DESC").all();
-      const { results: ch } = await env.DB.prepare("SELECT novel_id,idx,title,content FROM chapters WHERE ver='l' AND novel_id IN (SELECT id FROM novels WHERE is_live=1 AND hidden=0) ORDER BY novel_id,idx").all();
+      const { results: ch } = await env.DB.prepare("SELECT novel_id,idx,title,content,enc FROM chapters WHERE ver='l' AND novel_id IN (SELECT id FROM novels WHERE is_live=1 AND hidden=0) ORDER BY novel_id,idx").all();
+      for (const c of ch) { if (c.enc) c.content = await chapBody(env, +c.novel_id, c); }
       const { results: tt } = await env.DB.prepare('SELECT nid,idx,status,text,sig,src FROM tts_ch').all();
       const map = new Map(); tt.forEach((r) => map.set(r.nid + '#' + r.idx, r));
       const norm = (x) => String(x || '').replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\u0640/g, '').replace(/[\u064B-\u0652]/g, '').replace(/\s+/g, ' ').trim();
