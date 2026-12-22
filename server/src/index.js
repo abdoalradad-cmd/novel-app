@@ -4902,6 +4902,34 @@ async function route(request, env) {
       const { results } = await env.DB.prepare('SELECT u.id,u.email,u.name,u.role,u.created_at,u.premium_until,u.last_ip,u.last_seen,(SELECT COUNT(*) FROM novels n WHERE n.user_id=u.id) AS novels FROM users u ORDER BY u.id DESC LIMIT 1000').all();
       return json({ users: results.map((u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, createdAt: u.created_at, premiumUntil: u.premium_until || 0, premium: isPremium(u), novels: u.novels, lastIp: u.last_ip || '', lastSeen: u.last_seen || 0 })) });
     }
+    if ((g = /^\/api\/admin\/users\/(\d+)\/delete$/.exec(path)) && m === 'POST') {
+      const tid = +g[1];
+      const t = await env.DB.prepare('SELECT id,email,name,role FROM users WHERE id=?').bind(tid).first();
+      if (!t) return fail('المستخدم غير موجود', 404);
+      if (t.role === 'admin') return fail('مينفعش تمسح حساب أدمن', 403);
+      const owner = await env.DB.prepare("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").first();
+      if (owner && t.id === owner.id) return fail('ده الأدمن الأساسي ومينفعش يتمسح', 403);
+      const dels = [
+        ['DELETE FROM orders WHERE user_id=?', tid],
+        ['DELETE FROM purchases WHERE user_id=?', tid],
+        ['DELETE FROM grants WHERE user_id=?', tid],
+        ['DELETE FROM follows WHERE follower_id=?', tid],
+        ['DELETE FROM follows WHERE author_id=?', tid],
+        ['DELETE FROM sessions WHERE uid=?', tid],
+        ['DELETE FROM notes WHERE uid=?', tid],
+        ['DELETE FROM pts_votes WHERE voter=?', tid],
+        ['DELETE FROM pts_draws WHERE user_id=?', tid],
+        ['DELETE FROM visits WHERE uid=?', tid],
+        ['DELETE FROM presence WHERE uid=?', tid],
+        ['DELETE FROM ch_alerts WHERE uid=?', tid],
+        ['DELETE FROM withdrawals WHERE uid=?', tid],
+        ['DELETE FROM payments WHERE user_id=?', tid],
+        ['DELETE FROM users WHERE id=?', tid]
+      ];
+      const done = [];
+      for (const [sql, v] of dels) { try { const r = await env.DB.prepare(sql).bind(v).run(); done.push(sql.split(' ')[2] + '=' + ((r.meta && r.meta.changes) || 0)); } catch (e) { done.push(sql.split(' ')[2] + '=skip'); } }
+      return json({ ok: true, id: t.id, email: t.email, name: t.name, done });
+    }
     if ((g = /^\/api\/admin\/users\/(\d+)\/role$/.exec(path)) && m === 'POST') {
       const b = await body(request, 200), role = b.role === 'admin' ? 'admin' : 'user', tid = +g[1];
       const t = await env.DB.prepare('SELECT id,name,role FROM users WHERE id=?').bind(tid).first();
