@@ -41,6 +41,11 @@ async function checkPassword(password, stored) {
   const got = b64(await pbkdf2(password, unb64(salt), parseInt(iter, 10)));
   return safeEqual(got, hash);
 }
+/* باسورد مؤقت للاستعادة: حروف وأرقام من غير المتشابهات */
+const TEMP_ALPH = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+function genTempPass() { const b = crypto.getRandomValues(new Uint8Array(10)); let s = 'RP'; for (const x of b) s += TEMP_ALPH[x % TEMP_ALPH.length]; return s; }
+const TEMP_MS = 30 * 60000;
+
 async function getKey(env) {
   if (jwtKeyCache) return jwtKeyCache;
   let row = await env.DB.prepare("SELECT v FROM settings WHERE k='jwt'").first();
@@ -86,7 +91,7 @@ async function authUser(env, request) {
   const h = request.headers.get('Authorization') || '';
   const m = /^Bearer (.+)$/.exec(h); if (!m) return null;
   const p = await readToken(env, m[1]); if (!p) return null;
-  const u = await env.DB.prepare('SELECT id,email,name,role,premium_until,avatar,bio,links FROM users WHERE id=?').bind(p.uid).first();
+  const u = await env.DB.prepare('SELECT id,email,name,role,premium_until,avatar,bio,links,pw_must,pw_temp_exp FROM users WHERE id=?').bind(p.uid).first();
   if (u && !(await devEnter(env, u, devOf(request)))) { devMsgs.set(request, devBlockMsg(u)); return null; }
   return u;
 }
@@ -99,7 +104,7 @@ const userOut = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, 
 
 /* ---------- ترقية القاعدة تلقائيًا (للقواعد القديمة) ---------- */
 let migrated = false;
-const SCHEMA_V = 5;
+const SCHEMA_V = 6;
 async function ensureSchema(env) {
   if (migrated) return;
   try { const r = await env.DB.prepare("SELECT v FROM settings WHERE k='schema_v'").first(); if (r && r.v && JSON.parse(r.v).v === SCHEMA_V) { migrated = true; return; } } catch (e) {}
@@ -176,6 +181,12 @@ async function ensureSchema(env) {
   try { await env.DB.prepare('SELECT src FROM tts_ch LIMIT 1').first(); } catch (e) { await env.DB.prepare("ALTER TABLE tts_ch ADD COLUMN src TEXT NOT NULL DEFAULT ''").run(); }
   for (const [c, d] of [['author_uid', 'INTEGER NOT NULL DEFAULT 0'], ['status', "TEXT NOT NULL DEFAULT 'ok'"]]) {
     try { await env.DB.prepare('SELECT ' + c + ' FROM news LIMIT 1').first(); } catch (e) { try { await env.DB.prepare('ALTER TABLE news ADD COLUMN ' + c + ' ' + d).run(); } catch (e2) {} }
+  /* استعادة الباسورد: باسورد مؤقت على المستخدم + صفوف في انتظار الإرسال */
+  for (const [c, d] of [['pw_temp', "TEXT NOT NULL DEFAULT ''"], ['pw_temp_exp', 'INTEGER NOT NULL DEFAULT 0'], ['pw_must', 'INTEGER NOT NULL DEFAULT 0']]) {
+    try { await env.DB.prepare('SELECT ' + c + ' FROM users LIMIT 1').first(); } catch (e) { try { await env.DB.prepare('ALTER TABLE users ADD COLUMN ' + c + ' ' + d).run(); } catch (e2) {} }
+  }
+  for (const q of ['CREATE TABLE IF NOT EXISTS pw_resets (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, email TEXT NOT NULL DEFAULT \'\', temp TEXT NOT NULL DEFAULT \'\', exp INTEGER NOT NULL DEFAULT 0, ip TEXT NOT NULL DEFAULT \'\', ua TEXT NOT NULL DEFAULT \'\', created_ts INTEGER NOT NULL DEFAULT 0, sent INTEGER NOT NULL DEFAULT 0, sent_ts INTEGER NOT NULL DEFAULT 0)',
+    'CREATE INDEX IF NOT EXISTS idx_pwr_sent ON pw_resets(sent, exp)']) { try { await env.DB.prepare(q).run(); } catch (e) {} }
   }
   try { await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('schema_v',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(JSON.stringify({ v: SCHEMA_V })).run(); } catch (e) {}
   /* بذرة عدّاد «من البداية»: بنسجّل معرّفات الأجهزة اللي في visits مرة واحدة (للتكرار بس، من غير أي بيانات حساب)
@@ -3248,15 +3259,34 @@ async function route(request, env) {
     if (!(await devEnter(env, u, dev))) return fail(devBlockMsg(u), 403);
     return json({ token: await makeToken(env, u.id), user: await withOwner(env, userOut(u)) });
   }
+  if (path === '/api/auth/forgot' && m === 'POST') {
+    /* طلب باسورد مؤقت: الرد واحد في كل الحالات — نفس الحالة ونفس الجسم ونفس التوقيت تقريبًا */
+    const b = await body(request);
+    const email = str(b.email, 120).trim().toLowerCase();
+    if (await tooMany(env, 'fg:' + ip, 6, 900000) || (email && await tooMany(env, 'fge:' + email, 3, 3600000))) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
+    await noteAttempt(env, 'fg:' + ip); if (email) await noteAttempt(env, 'fge:' + email);
+    const neutral = () => json({ ok: true }, 200);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) { await hashPassword('noop-invalid'); return neutral(); }
+    const u = await env.DB.prepare('SELECT id,email FROM users WHERE email=?').bind(email).first();
+    if (!u) { await hashPassword('noop-missing'); return neutral(); }
+    const temp = genTempPass(), exp = Date.now() + TEMP_MS;
+    await env.DB.prepare('UPDATE users SET pw_temp=?,pw_temp_exp=?,pw_must=1 WHERE id=?').bind(await hashPassword(temp), exp, u.id).run();
+    await env.DB.prepare('DELETE FROM pw_resets WHERE uid=? AND sent=0').bind(u.id).run();
+    await env.DB.prepare('INSERT INTO pw_resets (uid,email,temp,exp,ip,ua,created_ts) VALUES (?,?,?,?,?,?,?)')
+      .bind(u.id, u.email, temp, exp, ip, str(request.headers.get('User-Agent'), 200), Date.now()).run();
+    return neutral();
+  }
   if (path === '/api/login' && m === 'POST') {
     const b = await body(request);
     const email = str(b.email, 120).trim().toLowerCase();
     const key = 'login:' + email + ':' + ip;
     if (await tooMany(env, key, 10, 900000)) return fail('محاولات كتير، استنى ربع ساعة وجرّب تاني', 429);
-    const u = await env.DB.prepare('SELECT id,email,name,role,pass_hash,premium_until,avatar,bio,links FROM users WHERE email=?').bind(email).first();
-    if (!u || !(await checkPassword(String(b.password || ''), u.pass_hash))) { await noteAttempt(env, key); return fail('الإيميل أو الباسورد غلط', 401); }
+    const u = await env.DB.prepare('SELECT id,email,name,role,pass_hash,premium_until,avatar,bio,links,pw_temp,pw_temp_exp,pw_must FROM users WHERE email=?').bind(email).first();
+    let okPw = !!u && await checkPassword(String(b.password || ''), u.pass_hash), tempOk = false;
+    if (u && !okPw && u.pw_temp && (u.pw_temp_exp || 0) > Date.now() && (await checkPassword(String(b.password || ''), u.pw_temp))) { okPw = true; tempOk = true; }
+    if (!u || !okPw) { await noteAttempt(env, key); return fail('الإيميل أو الباسورد غلط', 401); }
     if (!(await devEnter(env, u, devOf(request)))) return fail(devBlockMsg(u), 403);
-    return json({ token: await makeToken(env, u.id), user: await withOwner(env, userOut(u)) });
+    return json({ token: await makeToken(env, u.id), user: await withOwner(env, userOut(u)), mustChange: tempOk || (!!u.pw_must && (u.pw_temp_exp || 0) > Date.now()) });
   }
 
   /* ----- عام: الروايات المعتمدة ----- */
@@ -3613,6 +3643,8 @@ async function route(request, env) {
   /* ----- كل ما بعد كده يحتاج تسجيل دخول ----- */
   const user = await authUser(env, request);
   if (!user) return fail(devMsgs.get(request) || 'سجّل الدخول الأول', 401);
+  /* داخل بباسورد مؤقت: مفيش أي حاجة متاحة غير تغيير الباسورد */
+  if (user.pw_must && (user.pw_temp_exp || 0) > Date.now() && path !== '/api/password' && path !== '/api/me' && path !== '/api/logout') return fail('لازم تغيّر الباسورد المؤقت الأول', 403);
   /* ----- رفع صورة (غلاف/بروفايل/إثبات تحويل/خبر) على R2: بيرجّع رابط بيفتح الصورة مباشرة ----- */
   if (path === '/api/img' && m === 'POST') {
     if (!env.TTS_BUCKET) return fail('التخزين مش متفعّل', 503);
@@ -3750,7 +3782,7 @@ async function route(request, env) {
     if (!isAdm) await notifyAdmins(env, user.name, '📰 بوست جديد من كاتب مستني مراجعتك', title, 'news');
     return json({ ok: true, id: r.meta.last_row_id, status: st });
   }
-  if (path === '/api/me' && m === 'GET') return json({ user: await withOwner(env, userOut(user)) });
+  if (path === '/api/me' && m === 'GET') return json({ user: await withOwner(env, userOut(user)), mustChange: !!(user.pw_must && (user.pw_temp_exp || 0) > Date.now()) });
   if (path === '/api/me' && m === 'PUT') {
     const b = await body(request), name = b.name === undefined ? user.name : str(b.name, 40).trim();
     if (name.length < 2) return fail('اكتب اسمك (حرفين على الأقل)');
@@ -3762,11 +3794,14 @@ async function route(request, env) {
   }
   if (path === '/api/password' && m === 'PUT') {
     const b = await body(request);
-    const row = await env.DB.prepare('SELECT pass_hash FROM users WHERE id=?').bind(user.id).first();
-    if (!(await checkPassword(String(b.oldPassword || ''), row.pass_hash))) return fail('الباسورد الحالي غلط', 401);
+    const row = await env.DB.prepare('SELECT pass_hash,pw_temp,pw_temp_exp,pw_must FROM users WHERE id=?').bind(user.id).first();
+    const old = String(b.oldPassword || '');
+    const oldOk = (await checkPassword(old, row.pass_hash)) || (!!row.pw_temp && (row.pw_temp_exp || 0) > Date.now() && (await checkPassword(old, row.pw_temp))) || (!old && !!row.pw_must && (row.pw_temp_exp || 0) > Date.now());
+    if (!oldOk) return fail('الباسورد الحالي غلط', 401);
     const np = String(b.newPassword || '');
     if (np.length < 8 || np.length > 100) return fail('الباسورد الجديد لازم يكون 8 حروف أو أكتر');
-    await env.DB.prepare('UPDATE users SET pass_hash=? WHERE id=?').bind(await hashPassword(np), user.id).run();
+    await env.DB.prepare("UPDATE users SET pass_hash=?,pw_temp='',pw_temp_exp=0,pw_must=0 WHERE id=?").bind(await hashPassword(np), user.id).run();
+    await env.DB.prepare('UPDATE pw_resets SET sent=1,sent_ts=? WHERE uid=? AND sent=0').bind(Date.now(), user.id).run();
     return json({ ok: true });
   }
 
@@ -4966,6 +5001,16 @@ async function route(request, env) {
       } catch (e) { out.total = null; }
       try { out.accounts = await cnt('SELECT COUNT(*) AS n FROM users'); const fa = await env.DB.prepare('SELECT MIN(created_at) AS t FROM users').first(); out.firstAccount = (fa && fa.t) || 0; } catch (e) { out.accounts = null; }
       return json(out);
+    }
+    if (path === '/api/admin/password-resets' && m === 'GET') {
+      const { results } = await env.DB.prepare("SELECT r.id,r.uid,r.email,r.temp,r.exp,r.created_ts,r.ip,u.name FROM pw_resets r LEFT JOIN users u ON u.id=r.uid WHERE r.sent=0 AND r.exp>? ORDER BY r.id DESC LIMIT 200").bind(Date.now()).all();
+      return json({ resets: results.map((r) => ({ id: r.id, uid: r.uid, email: r.email, name: r.name || '', temp: r.temp, expiresAt: r.exp, createdAt: r.created_ts, ip: r.ip || '', sent: false })) });
+    }
+    if ((g = /^\/api\/admin\/password-resets\/(\d+)\/sent$/.exec(path)) && m === 'POST') {
+      const rid = +g[1];
+      if (!(await env.DB.prepare('SELECT id FROM pw_resets WHERE id=?').bind(rid).first())) return fail('الطلب غير موجود', 404);
+      await env.DB.prepare('UPDATE pw_resets SET sent=1,sent_ts=? WHERE id=? AND sent=0').bind(Date.now(), rid).run();
+      return json({ ok: true });
     }
     if (path === '/api/admin/users' && m === 'GET') {
       const { results } = await env.DB.prepare('SELECT u.id,u.email,u.name,u.role,u.created_at,u.premium_until,u.last_ip,u.last_seen,(SELECT COUNT(*) FROM novels n WHERE n.user_id=u.id) AS novels FROM users u ORDER BY u.id DESC LIMIT 1000').all();
