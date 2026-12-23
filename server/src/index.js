@@ -3719,6 +3719,19 @@ async function route(request, env) {
 
   const PARA_CAP = 6000;
 
+/* التطبيق بيبعت تعليقاته بمعرّف siteId (novel-...) والموقع بيستخدم الرقم.
+   بنوحّد الاتنين على رقم الرواية علشان التعليقات تبقى في مكان واحد. */
+async function canonNid(env, nid) {
+  const v = String(nid || '');
+  if (/^\d+$/.test(v)) return v;
+  try {
+    const { results } = await env.DB.prepare("SELECT id FROM novels WHERE l_extra LIKE ? LIMIT 1").bind('%"siteId":"' + v + '"%').all();
+    if (results && results[0]) return String(results[0].id);
+  } catch (e) {}
+  return v;
+}
+
+
 /* إشعار الكاتب بتعليق جديد — من السيرفر نفسه علشان أي واجهة (موقع/تطبيق) تبقى مغطّاة */
 async function notifyNewComment(env, nid, ch, user, text) {
   try {
@@ -3741,8 +3754,9 @@ async function notifyNewComment(env, nid, ch, user, text) {
 
 /* ---------- تعليقات الفقرات: قراءة عامة ---------- */
   if (path === '/api/pc' && m === 'GET') {
-    const nid = str(url.searchParams.get('nid'), 64), ch = Math.max(0, Math.min(9999, Math.floor(+url.searchParams.get('ch') || 0)));
+    let nid = str(url.searchParams.get('nid'), 64); const ch = Math.max(0, Math.min(9999, Math.floor(+url.searchParams.get('ch') || 0)));
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(nid)) return fail('رواية غير صحيحة');
+    nid = await canonNid(env, nid);
     /* عدّادات بس لكل الفقرات: request واحد صغير لكل فصل، من غير أي نصوص تعليقات */
     if (url.searchParams.get('counts')) {
       const { results } = await env.DB.prepare("SELECT para, COUNT(*) AS n FROM pcomments WHERE nid=? AND ch=? AND status='ok' GROUP BY para").bind(nid, ch).all();
@@ -3862,8 +3876,9 @@ async function notifyNewComment(env, nid, ch, user, text) {
   /* ---------- تعليقات الفقرات: كتابة / رد / إيموجي / حذف ---------- */
   if (path === '/api/pc' && m === 'POST') {
     const b = await body(request, 4000);
-    const nid = str(b.nid, 64), ch = Math.max(0, Math.min(9999, Math.floor(+b.ch || 0))), para = Math.max(0, Math.min(PARA_CAP, Math.floor(+b.para || 0)));
+    let nid = str(b.nid, 64); const ch = Math.max(0, Math.min(9999, Math.floor(+b.ch || 0))), para = Math.max(0, Math.min(PARA_CAP, Math.floor(+b.para || 0)));
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(nid)) return fail('رواية غير صحيحة');
+    nid = await canonNid(env, nid);
     const text = str(b.text, 600).trim();
     if (text.length < 1) return fail('اكتب تعليق');
     if (text.length > 600) return fail('التعليق طويل — 600 حرف كفاية');
@@ -3884,9 +3899,11 @@ async function notifyNewComment(env, nid, ch, user, text) {
     return json({ ok: true, id: r.meta.last_row_id });
   }
   if (path === '/api/pc/react' && m === 'POST') {
-    const b = await body(request, 1200), nid = str(b.nid, 64), emoji = str(b.emoji, 12);
+    const b = await body(request, 1200), emoji = str(b.emoji, 12);
+    let nid = str(b.nid, 64);
     const ch = Math.max(0, Math.min(9999, Math.floor(+b.ch || 0))), para = Math.max(0, Math.min(6000, Math.floor(+b.para || 0)));
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(nid)) return fail('رواية غير صحيحة');
+    nid = await canonNid(env, nid);
     if (!['like', 'love', 'laugh', 'wow', 'sad', 'fire'].includes(emoji)) return fail('إيموجي غير صحيح');
     const ex = await env.DB.prepare("SELECT id FROM pcomments WHERE nid=? AND ch=? AND para=? AND uid=? AND kind='e' AND emoji=? AND status='ok'").bind(nid, ch, para, user.id, emoji).first();
     if (ex) { await env.DB.prepare("UPDATE pcomments SET status='del' WHERE id=?").bind(ex.id).run(); await fbSignal(env, 'live/comments/' + nid + '__' + ch); bumpNvVer(env); return json({ ok: true, on: false }); }
@@ -4321,6 +4338,17 @@ async function notifyNewComment(env, nid, ch, user, text) {
   /* ----- الأدمن ----- */
   if (path.startsWith('/api/admin/')) {
     if (user.role !== 'admin') return fail('للأدمن فقط', 403);
+    /* توحيد معرّفات التعليقات القديمة (siteId) على رقم الرواية — مرة واحدة */
+    if (path === '/api/admin/pc/canon' && m === 'POST') {
+      const { results } = await env.DB.prepare('SELECT DISTINCT nid FROM pcomments').all();
+      let moved = 0, scanned = 0;
+      for (const r of results) {
+        scanned++;
+        const c = await canonNid(env, r.nid);
+        if (c !== r.nid) { const u = await env.DB.prepare('UPDATE pcomments SET nid=? WHERE nid=?').bind(c, r.nid).run(); moved += (u && u.meta && u.meta.changes) || 0; }
+      }
+      return json({ ok: true, scanned, moved });
+    }
     /* قراءة إشعارات أي حساب (أدمن فقط، قراءة بس) — للتأكد إن الإشعارات بتتكتب */
     if (path === '/api/admin/notes' && m === 'GET') {
       const uid = Math.floor(+url.searchParams.get('uid') || 0), lim = Math.max(1, Math.min(100, Math.floor(+url.searchParams.get('limit') || 30)));
