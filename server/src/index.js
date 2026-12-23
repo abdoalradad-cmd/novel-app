@@ -3177,6 +3177,76 @@ export default {
   }
 };
 
+/* ---------- مسابقة البكرة: حروف عنوان «لِم حشرتني أعمَى» ---------- */
+const WHEEL_DEF = { on: false, novel: 0, title: 'لِم حشرتني أعمَى', profileUrl: '', pageUrl: '', postUrl: '', chance: 25, hours: 12, ipLock: true, maxWinners: 2 };
+const WHEEL_DIAC = /[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]/g;
+function wheelLettersOf(title) {
+  const t = String(title || '').replace(WHEEL_DIAC, '').replace(/[^\u0621-\u064A]/g, '');
+  const seen = new Set(), out = [];
+  for (const ch of t) { if (!seen.has(ch)) { seen.add(ch); out.push(ch); } }
+  return out;
+}
+function whSig(s) { let h = 0; s = String(s || ''); for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return (h >>> 0).toString(36); }
+async function wheelConf(env) {
+  const w = (await getSetting(env, 'wheel')) || {};
+  const c = { ...WHEEL_DEF, ...w };
+  c.title = str(c.title, 80).trim() || WHEEL_DEF.title;
+  c.chance = Math.min(100, Math.max(1, Math.floor(+c.chance || 25)));
+  c.hours = Math.min(168, Math.max(1, Math.floor(+c.hours || 12)));
+  c.maxWinners = Math.min(10, Math.max(1, Math.floor(+c.maxWinners || 2)));
+  c.novel = Math.max(0, Math.floor(+c.novel || 0));
+  c.ipLock = c.ipLock !== false;
+  c.letters = wheelLettersOf(c.title);
+  c.ready = !!(c.profileUrl && c.pageUrl && c.postUrl);
+  return c;
+}
+async function wheelNovelId(env, c) {
+  if (c.novel) return c.novel;
+  const r = await env.DB.prepare("SELECT id FROM novels WHERE is_live=1 AND hidden=0 AND l_title LIKE '%حشرتني%' ORDER BY id LIMIT 1").first();
+  return r ? r.id : 0;
+}
+async function wheelWinners(env) {
+  const { results } = await env.DB.prepare('SELECT rank,uid,name,avatar,ts FROM wheel_winners ORDER BY rank ASC LIMIT 10').all();
+  return results.map((r) => ({ rank: r.rank, name: r.name, avatar: r.avatar || '', ts: r.ts }));
+}
+async function wheelState(env, me, ip, dev) {
+  const c = await wheelConf(env), wins = await wheelWinners(env), now = Date.now();
+  const out = { on: !!c.on, novel: await wheelNovelId(env, c), title: c.title, letters: c.letters.map((ch) => ({ ch, got: false })),
+    winners: wins, maxWinners: c.maxWinners, stopped: wins.length >= c.maxWinners, chance: c.chance, hours: c.hours, ready: c.ready,
+    links: { profile: c.profileUrl || '', page: c.pageUrl || '', post: c.postUrl || '' }, me: null };
+  if (!me) return out;
+  const { results: mine } = await env.DB.prepare('SELECT letter FROM wheel_letters WHERE uid=?').bind(me.id).all();
+  const have = new Set(mine.map((r) => r.letter));
+  out.letters.forEach((x) => { x.got = have.has(x.ch); });
+  const { results: gs } = await env.DB.prepare('SELECT k,sig FROM wheel_gate WHERE uid=?').bind(me.id).all();
+  const gm = {}; gs.forEach((r) => { gm[r.k] = r.sig; });
+  const gate = { profile: !c.profileUrl ? 'none' : (gm.profile === whSig(c.profileUrl) ? 'ok' : 'todo'),
+    page: !c.pageUrl ? 'none' : (gm.page === whSig(c.pageUrl) ? 'ok' : 'todo'),
+    post: !c.postUrl ? 'none' : (gm.post === whSig(c.postUrl) ? 'ok' : 'todo') };
+  const winMs = c.hours * 3600000;
+  const last = await env.DB.prepare('SELECT ts FROM wheel_spins WHERE uid=? ORDER BY ts DESC LIMIT 1').bind(me.id).first();
+  let nextAt = last ? last.ts + winMs : 0, blocked = '';
+  if (!c.on) blocked = 'off';
+  else if (out.stopped) blocked = 'done';
+  else if (!c.ready) blocked = 'notready';
+  else if (gate.profile !== 'ok' || gate.page !== 'ok' || gate.post !== 'ok') blocked = 'gate';
+  else if (nextAt > now) blocked = 'wait';
+  if (!blocked && c.ipLock && ip && ip !== 'x') {
+    const q = dev ? 'SELECT uid,ts FROM wheel_spins WHERE uid<>? AND ts>? AND (ip=? OR dev=?) ORDER BY ts DESC LIMIT 1' : 'SELECT uid,ts FROM wheel_spins WHERE uid<>? AND ts>? AND ip=? ORDER BY ts DESC LIMIT 1';
+    const row = dev ? await env.DB.prepare(q).bind(me.id, now - winMs, ip, dev).first() : await env.DB.prepare(q).bind(me.id, now - winMs, ip).first();
+    if (row) { blocked = 'other'; nextAt = Math.max(nextAt, row.ts + winMs); }
+  }
+  let ticket = '';
+  if (!blocked) {
+    const rnd = crypto.getRandomValues(new Uint8Array(18));
+    ticket = b64u(rnd);
+    await env.DB.prepare('INSERT INTO wheel_tickets (t,uid,exp,used) VALUES (?,?,?,0)').bind(ticket, me.id, now + 180000).run();
+    await env.DB.prepare('DELETE FROM wheel_tickets WHERE uid=? AND exp<?').bind(me.id, now - 60000).run();
+  }
+  out.me = { id: me.id, name: me.name, have: have.size, need: c.letters.length, gate, blocked, nextAt, left: Math.max(0, nextAt - now), ticket };
+  return out;
+}
+
 async function route(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
@@ -3344,11 +3414,12 @@ async function route(request, env) {
     const byNovel = {};
     const chapLocked = {};
     chs.forEach((c) => { (byNovel[c.novel_id] = byNovel[c.novel_id] || []).push({ title: c.title, locked: !!c.locked }); if (c.locked) chapLocked[c.novel_id] = true; });
+    const _wc = await wheelConf(env), _wid = _wc.on ? await wheelNovelId(env, _wc) : 0;
     return json({ novels: results.map((r) => {
       const x = extraOf(r.l_extra);
       return { id: r.id, siteId: x.siteId || '', title: r.l_title, subtitle: x.subtitle, author: r.l_author || r.owner, genre: r.l_genre, tags: parseTags(r.l_tags),
         synopsis: r.l_synopsis, cover: r.l_cover, novelStatus: x.novelStatus, promoUrl: x.promoUrl, pdfUrl: (x.pdfUrl && !(x.lockPdf !== false && (x.lockAll || chapLocked[r.id]))) ? x.pdfUrl : '', grad: x.grad, icon: x.icon, allowSharing: x.allowSharing, paper: !!x.paper, price: x.price, oldPrice: x.oldPrice, locked: !!x.lockAll, pdfLocked: !!(x.pdfUrl && x.lockPdf !== false && (x.lockAll || chapLocked[r.id])),
-        publishedAt: r.published_at, owner: r.owner, uid: r.user_id, chapters: (byNovel[r.id] || []).map((c, i) => (x.rel[i] ? { ...c, release: x.rel[i] } : c)) };
+        publishedAt: r.published_at, owner: r.owner, uid: r.user_id, wheel: _wid && r.id === _wid ? 1 : 0, chapters: (byNovel[r.id] || []).map((c, i) => (x.rel[i] ? { ...c, release: x.rel[i] } : c)) };
     }) }, 200, { 'Cache-Control': 'public, max-age=60' });
   }
   if ((g = /^\/api\/novels\/(\d+)\/unlock$/.exec(path)) && m === 'POST') {
@@ -3477,6 +3548,10 @@ async function route(request, env) {
 
   /* ----- المسابقات (عام) ----- */
   if (path === '/api/contest' && m === 'GET') { const me = request.headers.get('Authorization') ? await authUser(env, request) : null; return json(await contestPublic(env, me), 200, { 'Cache-Control': 'no-store' }); }
+  if (path === '/api/wheel/state' && m === 'GET') {
+    const me = request.headers.get('Authorization') ? await authUser(env, request) : null;
+    return json(await wheelState(env, me, ip, devOf(request)), 200, { 'Cache-Control': 'no-store' });
+  }
   if (path === '/api/fans' && m === 'GET') { const au = Math.max(0, Math.floor(+url.searchParams.get('author') || 0)); return json({ fans: await fansOf(env, au) }, 200, { 'Cache-Control': 'public, max-age=60' }); }
   if (path === '/api/points' && m === 'GET') { const me = request.headers.get('Authorization') ? await authUser(env, request) : null; return json(await pointsPublic(env, me), 200, { 'Cache-Control': 'no-store' }); }
 
@@ -3645,6 +3720,69 @@ async function route(request, env) {
   if (!user) return fail(devMsgs.get(request) || 'سجّل الدخول الأول', 401);
   /* داخل بباسورد مؤقت: مفيش أي حاجة متاحة غير تغيير الباسورد */
   if (user.pw_must && (user.pw_temp_exp || 0) > Date.now() && path !== '/api/password' && path !== '/api/me' && path !== '/api/logout') return fail('لازم تغيّر الباسورد المؤقت الأول', 403);
+  /* ---------- مسابقة البكرة: شروط + لف ---------- */
+  if (path === '/api/wheel/gate' && m === 'POST') {
+    const c = await wheelConf(env), b = await body(request, 400), k = String(b.k || '').trim();
+    const map = { profile: c.profileUrl, page: c.pageUrl, post: c.postUrl };
+    if (!map[k]) return fail('ده مش من شروط المسابقة', 400);
+    await env.DB.prepare('INSERT INTO wheel_gate (uid,k,sig,ts) VALUES (?,?,?,?) ON CONFLICT(uid,k) DO UPDATE SET sig=excluded.sig, ts=excluded.ts').bind(user.id, k, whSig(map[k]), Date.now()).run();
+    return json({ ok: true, k, ...(await wheelState(env, user, ip, devOf(request))) }, 200, { 'Cache-Control': 'no-store' });
+  }
+  if (path === '/api/wheel/spin' && m === 'POST') {
+    if (await tooMany(env, 'whs:' + ip, 60, 3600000)) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
+    const c = await wheelConf(env), b = await body(request, 800), tk = str(b.ticket, 80).trim(), now = Date.now();
+    if (!c.on) return fail('المسابقة مش شغالة دلوقتي', 403);
+    const wins0 = await wheelWinners(env);
+    if (wins0.length >= c.maxWinners) return fail('المسابقة خلصت — كسب ' + c.maxWinners + ' خلاص', 409);
+    if (!c.ready) return fail('المسابقة لسه مش جاهزة — الأدمن لسه محددش روابط المتابعة', 409);
+    const { results: gs } = await env.DB.prepare('SELECT k,sig FROM wheel_gate WHERE uid=?').bind(user.id).all();
+    const gm = {}; gs.forEach((r) => { gm[r.k] = r.sig; });
+    const miss = [];
+    if (gm.profile !== whSig(c.profileUrl)) miss.push('متابعة البروفايل');
+    if (gm.page !== whSig(c.pageUrl)) miss.push('متابعة البيدج');
+    if (gm.post !== whSig(c.postUrl)) miss.push('لايك بوست المسابقة');
+    if (miss.length) return fail('لازم تكمل شروط المسابقة الأول: ' + miss.join(' + '), 403);
+    if (!tk) return fail('اطلب اللفة الأول', 400);
+    const t = await env.DB.prepare('SELECT uid,exp,used FROM wheel_tickets WHERE t=?').bind(tk).first();
+    if (!t || t.uid !== user.id) return fail('لفة غير صحيحة — حدّث الصفحة وجرّب تاني', 400);
+    if (t.used) return fail('اللفة دي اتستخدمت خلاص', 409);
+    if (t.exp < now) return fail('انتهت صلاحية اللفة — اضغط «لف البكرة» تاني', 409);
+    const winMs = c.hours * 3600000, dev = devOf(request);
+    const last = await env.DB.prepare('SELECT ts FROM wheel_spins WHERE uid=? ORDER BY ts DESC LIMIT 1').bind(user.id).first();
+    if (last && now - last.ts < winMs) return json({ error: 'استنى شوية — معادش فاضل غير ' + Math.ceil((winMs - (now - last.ts)) / 60000) + ' دقيقة على اللفة الجاية', blocked: 'wait', nextAt: last.ts + winMs, left: winMs - (now - last.ts) }, 429);
+    if (c.ipLock && ip && ip !== 'x') {
+      const q = dev ? 'SELECT uid,ts FROM wheel_spins WHERE uid<>? AND ts>? AND (ip=? OR dev=?) ORDER BY ts DESC LIMIT 1' : 'SELECT uid,ts FROM wheel_spins WHERE uid<>? AND ts>? AND ip=? ORDER BY ts DESC LIMIT 1';
+      const row = dev ? await env.DB.prepare(q).bind(user.id, now - winMs, ip, dev).first() : await env.DB.prepare(q).bind(user.id, now - winMs, ip).first();
+      if (row) return json({ error: 'أنت لفيت بحساب تاني خلال الـ12 ساعة دي، متحاولش تغش!', blocked: 'other', nextAt: row.ts + winMs, left: Math.max(0, row.ts + winMs - now) }, 409);
+    }
+    const used = await env.DB.prepare('UPDATE wheel_tickets SET used=1 WHERE t=? AND used=0 AND exp>?').bind(tk, now).run();
+    if (!(used && used.meta && used.meta.changes)) return fail('اللفة دي اتستخدمت خلاص', 409);
+    let letter = '', result = 'none';
+    if (randInt(100) < c.chance) {
+      const { results: mine } = await env.DB.prepare('SELECT letter FROM wheel_letters WHERE uid=?').bind(user.id).all();
+      const have = new Set(mine.map((r) => r.letter));
+      const rest = c.letters.filter((x) => !have.has(x));
+      if (rest.length) { letter = rest[randInt(rest.length)]; result = 'letter'; }
+    }
+    const ops = [env.DB.prepare('INSERT INTO wheel_spins (uid,ip,dev,result,letter,ts) VALUES (?,?,?,?,?,?)').bind(user.id, ip, dev, result, letter, now)];
+    if (letter) ops.push(env.DB.prepare('INSERT OR IGNORE INTO wheel_letters (uid,letter,ts) VALUES (?,?,?)').bind(user.id, letter, now));
+    await env.DB.batch(ops);
+    let won = 0;
+    if (letter) {
+      const { results: mine2 } = await env.DB.prepare('SELECT letter FROM wheel_letters WHERE uid=?').bind(user.id).all();
+      const have2 = new Set(mine2.map((r) => r.letter));
+      if (c.letters.every((x) => have2.has(x))) {
+        const ins = await env.DB.prepare('INSERT INTO wheel_winners (uid,rank,name,avatar,ts) SELECT ?, COALESCE(MAX(rank),0)+1, ?, ?, ? FROM wheel_winners WHERE (SELECT COUNT(*) FROM wheel_winners) < ? AND NOT EXISTS (SELECT 1 FROM wheel_winners WHERE uid=?)').bind(user.id, user.name, user.avatar || '', now, c.maxWinners, user.id).run();
+        if (ins && ins.meta && ins.meta.changes) {
+          const rr = await env.DB.prepare('SELECT rank FROM wheel_winners WHERE uid=?').bind(user.id).first();
+          won = (rr && rr.rank) || 0;
+          await notifyUser(env, user.id, '🎉 مبروك! كسبت في مسابقة «' + c.title + '»', 'جمعت كل حروف العنوان وكنت رقم ' + won + ' في الفايزين. الإدارة هتتواصل معاك لتسليم الجايزة.', 'wheel');
+          await notifyAdmins(env, 'مسابقة', '🏆 فايز جديد في مسابقة البكرة', user.name + ' جمع كل حروف العنوان ووصل رقم ' + won + ' في الفايزين.', 'wheel');
+        }
+      }
+    }
+    return json({ ok: true, result, letter, won, ...(await wheelState(env, user, ip, dev)) }, 200, { 'Cache-Control': 'no-store' });
+  }
   /* ----- رفع صورة (غلاف/بروفايل/إثبات تحويل/خبر) على R2: بيرجّع رابط بيفتح الصورة مباشرة ----- */
   if (path === '/api/img' && m === 'POST') {
     if (!env.TTS_BUCKET) return fail('التخزين مش متفعّل', 503);
@@ -4129,6 +4267,45 @@ async function route(request, env) {
   /* ----- الأدمن ----- */
   if (path.startsWith('/api/admin/')) {
     if (user.role !== 'admin') return fail('للأدمن فقط', 403);
+    if (path === '/api/admin/wheel' && m === 'GET') {
+      const c = await wheelConf(env), wins = await wheelWinners(env);
+      const { results: players } = await env.DB.prepare('SELECT w.uid,COUNT(*) AS n,MAX(w.ts) AS last,u.name,u.avatar FROM wheel_letters w LEFT JOIN users u ON u.id=w.uid GROUP BY w.uid ORDER BY n DESC, last DESC LIMIT 30').all();
+      const sp = await env.DB.prepare('SELECT COUNT(*) AS n FROM wheel_spins WHERE ts>?').bind(Date.now() - 86400000).first();
+      const tot = await env.DB.prepare('SELECT COUNT(*) AS n FROM wheel_spins').first();
+      return json({ conf: c, novel: await wheelNovelId(env, c), winners: wins, players: players.map((p) => ({ uid: p.uid, name: p.name || '', avatar: p.avatar || '', letters: p.n, last: p.last })), spins24: sp ? sp.n : 0, spins: tot ? tot.n : 0 });
+    }
+    if (path === '/api/admin/wheel' && m === 'POST') {
+      const b = await body(request, 4000), cur = await wheelConf(env);
+      const lnk = (v) => { const s = str(v, 400).trim(); if (s && !/^https?:\/\/[^\s]+$/i.test(s)) throw new Error('كل اللينكات لازم تبدأ بـ http أو https'); return s; };
+      let next;
+      try {
+        next = {
+          on: b.on === undefined ? cur.on : !!b.on,
+          novel: b.novel === undefined ? cur.novel : Math.max(0, Math.floor(+b.novel || 0)),
+          title: str(b.title === undefined ? cur.title : b.title, 80).trim() || WHEEL_DEF.title,
+          profileUrl: lnk(b.profileUrl === undefined ? cur.profileUrl : b.profileUrl),
+          pageUrl: lnk(b.pageUrl === undefined ? cur.pageUrl : b.pageUrl),
+          postUrl: lnk(b.postUrl === undefined ? cur.postUrl : b.postUrl),
+          chance: Math.min(100, Math.max(1, Math.floor(+(b.chance === undefined ? cur.chance : b.chance) || 25))),
+          hours: Math.min(168, Math.max(1, Math.floor(+(b.hours === undefined ? cur.hours : b.hours) || 12))),
+          maxWinners: Math.min(10, Math.max(1, Math.floor(+(b.maxWinners === undefined ? cur.maxWinners : b.maxWinners) || 2))),
+          ipLock: b.ipLock === undefined ? cur.ipLock : !!b.ipLock,
+        };
+      } catch (e) { return fail(e.message || 'بيانات غير صحيحة'); }
+      await setSetting(env, 'wheel', next);
+      await bumpNvVer(env);
+      return json({ ok: true, conf: await wheelConf(env) });
+    }
+    if (path === '/api/admin/wheel/reset' && m === 'POST') {
+      const b = await body(request, 400), what = String(b.what || ''), uid = Math.floor(+b.uid || 0), now = Date.now();
+      const del = async (sql, args) => { const r = await env.DB.prepare(sql).bind(...args).run(); return (r && r.meta && r.meta.changes) || 0; };
+      let done = 0;
+      if (what === 'spins' || what === 'all') done += uid ? await del('DELETE FROM wheel_spins WHERE uid=?', [uid]) : await del('DELETE FROM wheel_spins WHERE ts<?', [now + 1]);
+      if (what === 'letters' || what === 'all') done += uid ? await del('DELETE FROM wheel_letters WHERE uid=?', [uid]) : await del('DELETE FROM wheel_letters WHERE ts<?', [now + 1]);
+      if (what === 'winners' || what === 'all') done += await del('DELETE FROM wheel_winners', []);
+      if (!done && what !== 'all') return fail('مفيش حاجة اتمسحت');
+      return json({ ok: true, done, winners: await wheelWinners(env) });
+    }
     if (path === '/api/admin/site' && m === 'GET') { const st = (await getSetting(env, 'site_pub')) || {}; return json({ site: st }); }
     if (path === '/api/admin/grants' && m === 'GET') {
       const nid = new URL(request.url).searchParams.get('novelId') || '';
