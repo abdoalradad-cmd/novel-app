@@ -4346,14 +4346,6 @@ async function notifyNewComment(env, nid, ch, user, text) {
         : await env.DB.prepare('SELECT id,uid,kind,novel_ref,who,title,text,ts FROM notes ORDER BY ts DESC LIMIT ?').bind(lim).all();
       return json({ notes: results }, 200, { 'Cache-Control': 'no-store' });
     }
-    /* TEMP-1050: مسح إشعار واحد بالمعرّف (يُزال بعد الاستخدام) */
-    if (path === '/api/admin/notes/del' && m === 'POST') {
-      const b = await body(request, 4000).catch(() => ({}));
-      const id = Math.floor(+(b && b.id) || 0);
-      if (!id) return fail('id مطلوب', 400);
-      const r = await env.DB.prepare('DELETE FROM notes WHERE id=?').bind(id).run();
-      return json({ ok: true, id: id, deleted: (r && r.meta && r.meta.changes) || 0 });
-    }
     /* ترحيل تعليقات الفصول القديمة (Firebase) لجدول pcomments — بيقبل قائمة جاهزة وبيتخطى الموجود */
     if (path === '/api/admin/pc/import' && m === 'POST') {
       const b = await body(request, 2000000);
