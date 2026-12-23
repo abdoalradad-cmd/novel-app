@@ -3276,6 +3276,125 @@ async function route(request, env) {
   }
 
   /* ----- حسابات ----- */
+  /* ---------- صفحة إدارة المسابقة: بتتقدم من السيرفر نفسه، وبدخول الأدمن بس ---------- */
+  if (path === '/admin/wheel' && m === 'GET') {
+    const html = `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>إدارة مسابقة البكرة — RadPad</title>
+<style>
+:root{--g:#065f46;--g2:#0b7a5c;--bg:#f1f5f2;--card:#fff;--tx:#0f172a;--mut:#64748b;--line:#e2e8e5}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font-family:Cairo,system-ui,-apple-system,"Segoe UI",sans-serif;padding:16px}
+.wrap{max-width:640px;margin:0 auto}
+h1{font-size:1.15rem;margin:6px 0 14px;color:var(--g)}
+.card{background:var(--card);border-radius:16px;padding:14px;margin-bottom:12px;box-shadow:0 6px 18px -12px rgba(2,44,34,.35)}
+label{display:block;font-size:.8rem;font-weight:800;margin:10px 0 4px;color:#334155}
+input[type=text],input[type=url],input[type=email],input[type=password],input[type=number]{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font:inherit;background:#fbfdfb}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+.row>*{flex:1;min-width:140px}
+button{padding:11px 16px;border:0;border-radius:11px;background:var(--g);color:#fff;font:inherit;font-weight:800;cursor:pointer}
+button.sec{background:#e8f0ec;color:#0b3b2e}
+button.red{background:#fee2e2;color:#b91c1c}
+button:disabled{opacity:.5}
+.msg{font-size:.82rem;font-weight:800;margin-top:8px;min-height:18px}
+.ok{color:#047857}.err{color:#b91c1c}
+.win{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px dashed var(--line);font-size:.85rem}
+.mut{color:var(--mut);font-size:.78rem}
+</style></head><body><div class="wrap">
+<h1>🎡 إدارة مسابقة البكرة</h1>
+
+<div class="card" id="login">
+  <div class="mut" style="margin-bottom:6px">ادخل بإيميل الأدمن وكلمة السر بتاعتك.</div>
+  <label>الإيميل</label><input id="em" type="email" dir="ltr" autocomplete="username">
+  <label>كلمة السر</label><input id="pw" type="password" dir="ltr" autocomplete="current-password">
+  <div class="msg" id="lm"></div>
+  <button id="lb" style="width:100%;margin-top:10px">دخول</button>
+</div>
+
+<div id="panel" style="display:none">
+  <div class="card">
+    <label style="display:flex;align-items:center;gap:8px"><input id="on" type="checkbox" style="width:auto"> <span>المسابقة شغالة (الزر يظهر للقرّاء)</span></label>
+    <label>عنوان المسابقة (بيتاخد منه الحروف)</label><input id="title" type="text">
+    <label>لينك البروفايل (متابعة)</label><input id="profileUrl" type="url" dir="ltr">
+    <label>لينك البيدج (متابعة)</label><input id="pageUrl" type="url" dir="ltr">
+    <label>لينك بوست المسابقة (لايك)</label><input id="postUrl" type="url" dir="ltr">
+    <div class="row"><div><label>نسبة ظهور الحرف %</label><input id="chance" type="number" min="1" max="100" dir="ltr"></div>
+      <div><label>العدّاد بالساعات</label><input id="hours" type="number" min="1" max="168" dir="ltr"></div></div>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:10px"><input id="ipLock" type="checkbox" style="width:auto"> <span>لفة واحدة لكل جهاز أو IP في المدة (حتى لو دخل بحساب تاني)</span></label>
+    <div class="row" style="margin-top:12px"><button id="save">💾 حفظ</button></div>
+    <div class="msg" id="sm"></div>
+  </div>
+
+  <div class="card"><b style="font-size:.9rem">الفايزين واللاعبين</b><div id="winners" style="margin-top:8px"></div><div id="players" class="mut" style="margin-top:10px"></div></div>
+
+  <div class="card"><b style="font-size:.9rem">تصفير</b>
+    <div class="row" style="margin-top:10px">
+      <button class="sec" data-reset="spins">تصفير عدادات اللف</button>
+      <button class="sec" data-reset="letters">مسح الحروف</button>
+      <button class="sec" data-reset="winners">مسح الفايزين</button>
+      <button class="red" data-reset="all">تصفير كل حاجة</button>
+    </div><div class="msg" id="rm"></div>
+  </div>
+</div>
+
+<script>
+(function(){
+  var T = sessionStorage.getItem('rpw_adm_tok') || '';
+  function $(i){return document.getElementById(i);}
+  function api(path, opt){
+    opt = opt || {};
+    var h = {'Content-Type':'application/json'};
+    if (T) h.Authorization = 'Bearer ' + T;
+    return fetch(path, {method: opt.method || 'GET', headers: h, body: opt.body ? JSON.stringify(opt.body) : undefined, cache:'no-store'})
+      .then(function(r){ return r.json().catch(function(){return {}}).then(function(j){ if(!r.ok){ var e=new Error(j.error||('خطأ '+r.status)); e.status=r.status; throw e; } return j; }); });
+  }
+  function fill(d){
+    var c = d.conf || {};
+    $('on').checked = !!c.on;
+    $('title').value = c.title || '';
+    $('profileUrl').value = c.profileUrl || '';
+    $('pageUrl').value = c.pageUrl || '';
+    $('postUrl').value = c.postUrl || '';
+    $('chance').value = c.chance || 25;
+    $('hours').value = c.hours || 12;
+    $('ipLock').checked = c.ipLock !== false;
+    var w = (d.winners||[]).map(function(x){ return '<div class="win"><b>'+(x.rank===1?'🥇':'🥈')+' '+(x.name||'')+'</b><span class="mut">'+new Date(x.ts).toLocaleString('ar-EG')+'</span></div>'; }).join('');
+    $('winners').innerHTML = w || '<div class="mut">مفيش فايزين لسه.</div>';
+    $('players').innerHTML = 'حروف: <b>'+((c.letters||[]).join(' ')||'—')+'</b> · لفات آخر ٢٤ ساعة: <b>'+(d.spins24||0)+'</b> · إجمالي: <b>'+(d.spins||0)+'</b> · '+(c.ready?'✅ الروابط التلاتة متظبطة':'⚠️ ناقص لينك — اللف متوقف');
+    $('panel').style.display = 'block'; $('login').style.display = 'none';
+  }
+  function load(){ return api('/api/admin/wheel').then(fill).catch(function(e){ if(e.status===401||e.status===403){ $('panel').style.display='none'; $('login').style.display='block'; T=''; sessionStorage.removeItem('rpw_adm_tok'); } else { $('sm').textContent = e.message; $('sm').className='msg err'; } }); }
+  $('lb').onclick = function(){
+    var em = $('em').value.trim(), pw = $('pw').value;
+    $('lb').disabled = true; $('lm').textContent = '…'; $('lm').className='msg';
+    api('/api/login', {method:'POST', body:{email:em, password:pw}}).then(function(d){
+      if (!d.user || d.user.role !== 'admin') { $('lm').textContent = 'الحساب ده مش أدمن'; $('lm').className='msg err'; return; }
+      T = d.token; sessionStorage.setItem('rpw_adm_tok', T); return load();
+    }).catch(function(e){ $('lm').textContent = e.message; $('lm').className='msg err'; }).then(function(){ $('lb').disabled=false; });
+  };
+  $('save').onclick = function(){
+    $('save').disabled = true; $('sm').textContent = '…'; $('sm').className='msg';
+    api('/api/admin/wheel', {method:'POST', body:{
+      on: $('on').checked, title: $('title').value, profileUrl: $('profileUrl').value,
+      pageUrl: $('pageUrl').value, postUrl: $('postUrl').value,
+      chance: +$('chance').value || 25, hours: +$('hours').value || 12, ipLock: $('ipLock').checked
+    }}).then(function(d){ fill(d); $('sm').textContent = 'اتحفظ ✅'; $('sm').className='msg ok'; })
+      .catch(function(e){ $('sm').textContent = e.message; $('sm').className='msg err'; })
+      .then(function(){ $('save').disabled=false; });
+  };
+  Array.prototype.forEach.call(document.querySelectorAll('[data-reset]'), function(b){
+    b.onclick = function(){
+      var what = b.getAttribute('data-reset');
+      if (!confirm('متأكد؟ الحاجة دي مش هترجع تاني.')) return;
+      api('/api/admin/wheel/reset', {method:'POST', body:{what:what}}).then(function(){ $('rm').textContent='اتصفّر ✅'; $('rm').className='msg ok'; return load(); })
+        .catch(function(e){ $('rm').textContent = e.message; $('rm').className='msg err'; });
+    };
+  });
+  if (T) load();
+})();
+</script></div></body></html>`;
+    return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' } });
+  }
   if (path === '/api/register' && m === 'POST') {
     if (await tooMany(env, 'reg:' + ip, 8, 3600000)) return fail('محاولات كتير، جرّب بعد شوية', 429);
     const b = await body(request);
