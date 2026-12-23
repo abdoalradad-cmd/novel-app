@@ -5391,3 +5391,4 @@ button:disabled{opacity:.5}
   }
   return fail('غير موجود', 404);
 }
+// admin-wheel-page: 1
