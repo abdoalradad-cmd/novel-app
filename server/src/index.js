@@ -4321,6 +4321,14 @@ async function notifyNewComment(env, nid, ch, user, text) {
   /* ----- الأدمن ----- */
   if (path.startsWith('/api/admin/')) {
     if (user.role !== 'admin') return fail('للأدمن فقط', 403);
+    /* قراءة إشعارات أي حساب (أدمن فقط، قراءة بس) — للتأكد إن الإشعارات بتتكتب */
+    if (path === '/api/admin/notes' && m === 'GET') {
+      const uid = Math.floor(+url.searchParams.get('uid') || 0), lim = Math.max(1, Math.min(100, Math.floor(+url.searchParams.get('limit') || 30)));
+      const { results } = uid
+        ? await env.DB.prepare('SELECT id,uid,kind,novel_ref,who,title,text,ts FROM notes WHERE uid=? ORDER BY ts DESC LIMIT ?').bind(uid, lim).all()
+        : await env.DB.prepare('SELECT id,uid,kind,novel_ref,who,title,text,ts FROM notes ORDER BY ts DESC LIMIT ?').bind(lim).all();
+      return json({ notes: results }, 200, { 'Cache-Control': 'no-store' });
+    }
     /* ترحيل تعليقات الفصول القديمة (Firebase) لجدول pcomments — بيقبل قائمة جاهزة وبيتخطى الموجود */
     if (path === '/api/admin/pc/import' && m === 'POST') {
       const b = await body(request, 2000000);
