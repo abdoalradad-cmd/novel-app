@@ -3717,7 +3717,29 @@ async function route(request, env) {
     return fail('طلب غير صحيح', 400);
   }
 
-  /* ---------- تعليقات الفقرات: قراءة عامة ---------- */
+  const PARA_CAP = 6000;
+
+/* إشعار الكاتب بتعليق جديد — من السيرفر نفسه علشان أي واجهة (موقع/تطبيق) تبقى مغطّاة */
+async function notifyNewComment(env, nid, ch, user, text) {
+  try {
+    const nidNum = /^\d+$/.test(String(nid)) ? +nid : 0;
+    let nv = null;
+    if (nidNum) nv = await env.DB.prepare('SELECT id,user_id,title FROM novels WHERE id=?').bind(nidNum).first();
+    let target = nv ? (nv.user_id || 0) : 0;
+    if (!target) { const adm = await env.DB.prepare("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").first(); if (adm) target = adm.id; }
+    if (!target || target === user.id) return;
+    const who = str(user.name, 40) || 'قارئ';
+    const ref = String(nid) + '#' + ch;
+    const dup = await env.DB.prepare("SELECT 1 FROM notes WHERE uid=? AND kind='comment' AND who=? AND novel_ref=? AND ts>?").bind(target, who, ref, Date.now() - 3600000).first();
+    if (dup) return;
+    const head = '💬 تعليق جديد على فصلك';
+    const body = who + ' علّق على «' + (nv ? nv.title : '') + '» — فصل ' + (ch + 1) + ': ' + String(text).slice(0, 120);
+    await env.DB.prepare('INSERT INTO notes (uid,kind,novel_ref,who,title,text,ts) VALUES (?,?,?,?,?,?,?)').bind(target, 'comment', ref, who, head, body, Date.now()).run();
+    try { await sendPush(env, head, body, '', 'u_' + target, ref); } catch (e) {}
+  } catch (e) {}
+}
+
+/* ---------- تعليقات الفقرات: قراءة عامة ---------- */
   if (path === '/api/pc' && m === 'GET') {
     const nid = str(url.searchParams.get('nid'), 64), ch = Math.max(0, Math.min(9999, Math.floor(+url.searchParams.get('ch') || 0)));
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(nid)) return fail('رواية غير صحيحة');
@@ -3735,7 +3757,8 @@ async function route(request, env) {
     const para = url.searchParams.get('para');
     const hasPara = para !== null && para !== '' && !isNaN(+para);
     const q = "SELECT id,para,uid,name,avatar,kind,text,emoji,reply_to,ts FROM pcomments WHERE nid=? AND ch=? AND status='ok'" + (hasPara ? ' AND para=?' : '') + ' ORDER BY id ASC LIMIT 500';
-    const args = hasPara ? [nid, ch, Math.max(0, Math.floor(+para))] : [nid, ch];
+    /* نفس قص الكتابة بالظبط (0..6000) علشان التعليق اللي بيتحفظ على 6000 يتقري برضه */
+    const args = hasPara ? [nid, ch, Math.max(0, Math.min(PARA_CAP, Math.floor(+para)))] : [nid, ch];
     const { results } = await env.DB.prepare(q).bind(...args).all();
     return json({ items: results.map((r) => ({ id: r.id, para: r.para, uid: r.uid, name: r.name, avatar: r.avatar, kind: r.kind, text: r.text, emoji: r.emoji, replyTo: r.reply_to, ts: r.ts })) }, 200, { 'Cache-Control': 'no-store' });
   }
@@ -3839,7 +3862,7 @@ async function route(request, env) {
   /* ---------- تعليقات الفقرات: كتابة / رد / إيموجي / حذف ---------- */
   if (path === '/api/pc' && m === 'POST') {
     const b = await body(request, 4000);
-    const nid = str(b.nid, 64), ch = Math.max(0, Math.min(9999, Math.floor(+b.ch || 0))), para = Math.max(0, Math.min(6000, Math.floor(+b.para || 0)));
+    const nid = str(b.nid, 64), ch = Math.max(0, Math.min(9999, Math.floor(+b.ch || 0))), para = Math.max(0, Math.min(PARA_CAP, Math.floor(+b.para || 0)));
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(nid)) return fail('رواية غير صحيحة');
     const text = str(b.text, 600).trim();
     if (text.length < 1) return fail('اكتب تعليق');
@@ -3857,6 +3880,7 @@ async function route(request, env) {
     const r = await env.DB.prepare("INSERT INTO pcomments (nid,ch,para,uid,name,avatar,kind,text,emoji,reply_to,fp,status,ts) VALUES (?,?,?,?,?,?,'c',?,'',?,?,'ok',?)")
       .bind(nid, ch, para, user.id, str(user.name, 40) || 'قارئ', str(user.avatar, 400), text, replyTo, str(b.fp, 40), Date.now()).run();
     await fbSignal(env, 'live/comments/' + nid + '__' + ch); bumpNvVer(env);
+    await notifyNewComment(env, nid, ch, user, text);
     return json({ ok: true, id: r.meta.last_row_id });
   }
   if (path === '/api/pc/react' && m === 'POST') {
@@ -4297,6 +4321,24 @@ async function route(request, env) {
   /* ----- الأدمن ----- */
   if (path.startsWith('/api/admin/')) {
     if (user.role !== 'admin') return fail('للأدمن فقط', 403);
+    /* ترحيل تعليقات الفصول القديمة (Firebase) لجدول pcomments — بيقبل قائمة جاهزة وبيتخطى الموجود */
+    if (path === '/api/admin/pc/import' && m === 'POST') {
+      const b = await body(request, 2000000);
+      const rows = Array.isArray(b.items) ? b.items.slice(0, 500) : [];
+      let added = 0, skipped = 0;
+      for (const it of rows) {
+        const nid = str(it.nid, 64), ch = Math.max(0, Math.min(9999, Math.floor(+it.ch || 0)));
+        const para = Math.max(0, Math.min(PARA_CAP, Math.floor(+it.para || 0)));
+        const text = str(it.text, 600).trim(), name = str(it.name, 40) || 'قارئ';
+        const ts = Math.max(0, Math.floor(+it.ts || 0));
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(nid) || !text) { skipped++; continue; }
+        const ex = await env.DB.prepare("SELECT id FROM pcomments WHERE nid=? AND ch=? AND para=? AND name=? AND text=? AND ts=?").bind(nid, ch, para, name, text, ts).first();
+        if (ex) { skipped++; continue; }
+        await env.DB.prepare("INSERT INTO pcomments (nid,ch,para,uid,name,avatar,kind,text,emoji,reply_to,fp,status,ts) VALUES (?,?,?,0,?,'','c',?,'',0,'','ok',?)").bind(nid, ch, para, name, text, ts).run();
+        added++;
+      }
+      return json({ ok: true, added, skipped });
+    }
     if (path === '/api/admin/wheel' && m === 'GET') {
       const c = await wheelConf(env), wins = await wheelWinners(env);
       const { results: players } = await env.DB.prepare('SELECT w.uid,COUNT(*) AS n,MAX(w.ts) AS last,u.name,u.avatar FROM wheel_boxes w LEFT JOIN users u ON u.id=w.uid GROUP BY w.uid ORDER BY n DESC, last DESC LIMIT 30').all();
