@@ -4338,6 +4338,26 @@ async function notifyNewComment(env, nid, ch, user, text) {
   /* ----- الأدمن ----- */
   if (path.startsWith('/api/admin/')) {
     if (user.role !== 'admin') return fail('للأدمن فقط', 403);
+    /* تشخيص إشعار التعليق: بيجري نفس الكود ويرجّع الخطأ بدل ما يخفيه (أدمن فقط) */
+    if (path === '/api/admin/pc/notify-debug' && m === 'POST') {
+      const b = await body(request, 500);
+      const nid = str(b.nid, 64), ch = Math.max(0, Math.min(9999, Math.floor(+b.ch || 0)));
+      const out = { nid, ch, steps: [] };
+      try {
+        const nidNum = /^\d+$/.test(String(nid)) ? +nid : 0;
+        out.nidNum = nidNum;
+        const nv = nidNum ? await env.DB.prepare('SELECT id,user_id,title FROM novels WHERE id=?').bind(nidNum).first() : null;
+        out.novel = nv || null;
+        let target = nv ? (nv.user_id || 0) : 0;
+        out.target0 = target;
+        if (!target) { const adm = await env.DB.prepare("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").first(); if (adm) target = adm.id; out.admins = await env.DB.prepare("SELECT id,email,role FROM users WHERE role='admin' ORDER BY id LIMIT 5").all(); }
+        out.target = target;
+        const ins = await env.DB.prepare('INSERT INTO notes (uid,kind,novel_ref,who,title,text,ts) VALUES (?,?,?,?,?,?,?)').bind(target, 'comment', String(nid) + '#' + ch, '__debug__', 'debug', 'debug row', Date.now()).run();
+        out.insert = ins && ins.meta ? ins.meta : ins;
+        await env.DB.prepare("DELETE FROM notes WHERE who='__debug__'").run();
+      } catch (e) { out.error = String(e && e.message || e).slice(0, 300); }
+      return json(out, 200, { 'Cache-Control': 'no-store' });
+    }
     /* توحيد معرّفات التعليقات القديمة (siteId) على رقم الرواية — مرة واحدة */
     if (path === '/api/admin/pc/canon' && m === 'POST') {
       const { results } = await env.DB.prepare('SELECT DISTINCT nid FROM pcomments').all();
