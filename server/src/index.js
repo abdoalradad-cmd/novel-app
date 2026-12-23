@@ -3737,7 +3737,7 @@ async function notifyNewComment(env, nid, ch, user, text) {
   try {
     const nidNum = /^\d+$/.test(String(nid)) ? +nid : 0;
     let nv = null;
-    if (nidNum) nv = await env.DB.prepare('SELECT id,user_id,title FROM novels WHERE id=?').bind(nidNum).first();
+    if (nidNum) nv = await env.DB.prepare('SELECT id,user_id,l_title FROM novels WHERE id=?').bind(nidNum).first();
     let target = nv ? (nv.user_id || 0) : 0;
     if (!target) { const adm = await env.DB.prepare("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").first(); if (adm) target = adm.id; }
     if (!target || target === user.id) return;
@@ -3746,7 +3746,7 @@ async function notifyNewComment(env, nid, ch, user, text) {
     const dup = await env.DB.prepare("SELECT 1 FROM notes WHERE uid=? AND kind='comment' AND who=? AND novel_ref=? AND ts>?").bind(target, who, ref, Date.now() - 3600000).first();
     if (dup) return;
     const head = '💬 تعليق جديد على فصلك';
-    const body = who + ' علّق على «' + (nv ? nv.title : '') + '» — فصل ' + (ch + 1) + ': ' + String(text).slice(0, 120);
+    const body = who + ' علّق على «' + (nv ? (nv.l_title || '') : '') + '» — فصل ' + (ch + 1) + ': ' + String(text).slice(0, 120);
     await env.DB.prepare('INSERT INTO notes (uid,kind,novel_ref,who,title,text,ts) VALUES (?,?,?,?,?,?,?)').bind(target, 'comment', ref, who, head, body, Date.now()).run();
     try { await sendPush(env, head, body, '', 'u_' + target, ref); } catch (e) {}
   } catch (e) {}
@@ -4346,7 +4346,7 @@ async function notifyNewComment(env, nid, ch, user, text) {
       try {
         const nidNum = /^\d+$/.test(String(nid)) ? +nid : 0;
         out.nidNum = nidNum;
-        const nv = nidNum ? await env.DB.prepare('SELECT id,user_id,title FROM novels WHERE id=?').bind(nidNum).first() : null;
+        const nv = nidNum ? await env.DB.prepare('SELECT id,user_id,l_title FROM novels WHERE id=?').bind(nidNum).first() : null;
         out.novel = nv || null;
         let target = nv ? (nv.user_id || 0) : 0;
         out.target0 = target;
