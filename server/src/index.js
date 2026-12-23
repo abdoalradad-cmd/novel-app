@@ -403,7 +403,7 @@ const cleanPrice = (v) => { const n = parseFloat(String(v == null ? '' : v).repl
 function extraOf(raw) {
   const x = parseJson(raw);
   return { subtitle: x.subtitle || '', novelStatus: x.novelStatus || 'مستمرة', promoUrl: x.promoUrl || '', pdfUrl: x.pdfUrl || '', grad: GRADS.includes(x.grad) ? x.grad : GRADS[0],
-    icon: ICONS.includes(x.icon) ? x.icon : 'fa-book', allowSharing: x.allowSharing !== false, paper: !!x.paper, password: x.password || '', lockAll: !!x.lockAll, lockPdf: x.lockPdf !== false, price: cleanPrice(x.price), oldPrice: cleanPrice(x.oldPrice), siteId: x.siteId || '', rel: Array.isArray(x.rel) ? x.rel.slice(0, 2000).map((n) => +n || 0) : [] };
+    icon: ICONS.includes(x.icon) ? x.icon : 'fa-book', allowSharing: x.allowSharing !== false, paper: !!x.paper, password: x.password || '', lockAll: !!x.lockAll, lockPdf: x.lockPdf !== false, pdfKey: String(x.pdfKey || ''), price: cleanPrice(x.price), oldPrice: cleanPrice(x.oldPrice), siteId: x.siteId || '', rel: Array.isArray(x.rel) ? x.rel.slice(0, 2000).map((n) => +n || 0) : [] };
 }
 function myNovelRow(r) {
   return { id: r.id, status: r.status, isLive: !!r.is_live, hidden: !!r.hidden, rejectReason: r.reject_reason, updatedAt: r.updated_at, publishedAt: r.published_at,
