@@ -229,6 +229,23 @@ async function cryptNovel(env, nid) {
   return n;
 }
 const grantKeys = async (env, nid) => { const keys = ['u' + nid, String(nid)]; try { const nr = await env.DB.prepare('SELECT l_extra FROM novels WHERE id=?').bind(nid).first(); const sid = nr ? (extraOf(nr.l_extra).siteId || '') : ''; if (sid) keys.push(sid); } catch (e) {} return keys; };
+/* ---- PDF محمي: الملف على R2 وبيتقدم برابط موقّع قصير الأجل ---- */
+async function pdfSign(env, nid, uid, ttlMs) {
+  const bd = b64u(enc.encode(JSON.stringify({ p: 1, n: String(nid), u: uid, exp: Date.now() + ttlMs })));
+  const sg = await crypto.subtle.sign('HMAC', await getKey(env), enc.encode(bd));
+  return bd + '.' + b64u(sg);
+}
+async function pdfVerify(env, tok) {
+  try {
+    const parts = String(tok || '').split('.'); if (parts.length !== 2) return null;
+    const bd = parts[0];
+    const sg = await crypto.subtle.sign('HMAC', await getKey(env), enc.encode(bd));
+    if (b64u(sg) !== parts[1]) return null;
+    const o = JSON.parse(new TextDecoder().decode(unb64u(bd)));
+    if (!o || !o.p || !o.n || !(o.exp > Date.now())) return null;
+    return o;
+  } catch (e) { return null; }
+}
 /* ---- بوابة الصوت: الفصل المقفول مايتسمعش غير للي دافع ---- */
 async function novelByAnyId(env, nidRaw) {
   const s = String(nidRaw || '').trim();
@@ -3332,9 +3349,15 @@ async function route(request, env) {
     const x = extraOf(n.l_extra);
     const { results: cs } = await env.DB.prepare("SELECT locked FROM chapters WHERE novel_id=? AND ver='l'").bind(+g[1]).all();
     const anyLocked = cs.some((c) => c.locked);
-    if (!x.pdfUrl) return fail('مفيش ملف PDF للرواية دي', 404);
+    const hasR2Pdf = !!x.pdfKey;
+    if (!x.pdfUrl && !hasR2Pdf) return fail('مفيش ملف PDF للرواية دي', 404);
     const gated = !!(x.lockPdf !== false && (x.lockAll || anyLocked));
     if (gated && !(await hasUnlock(env, request, +g[1]))) return fail('الملف مقفول — لازم تشتري الرواية الأول', 403);
+    if (hasR2Pdf) {
+      const me2 = request.headers.get('Authorization') ? await authUser(env, request) : null;
+      const tok = await pdfSign(env, +g[1], (me2 && me2.id) || 0, 10 * 60000);
+      return json({ url: '/api/pdf/' + g[1] + '?k=' + encodeURIComponent(tok), ttl: 600 }, 200, { 'Cache-Control': 'private, no-store' });
+    }
     return json({ url: x.pdfUrl }, 200, { 'Cache-Control': 'private, no-store' });
   }
   if ((g = /^\/api\/novels\/(\d+)\/full$/.exec(path)) && m === 'GET') {
@@ -3844,6 +3867,23 @@ async function route(request, env) {
     const { results } = await env.DB.prepare('SELECT nid FROM purchases WHERE user_id=?').bind(user.id).all(), out = {};
     results.forEach((r) => { if (all[r.nid]) out[r.nid] = all[r.nid]; });
     return json({ keys: out }, 200, { 'Cache-Control': 'private, no-store' });
+  }
+
+  /* ----- تقديم PDF محمي (رابط موقّع قصير الأجل، أو توكن صاحبه) ----- */
+  if ((g = /^\/api\/pdf\/(\d+)$/.exec(path)) && m === 'GET') {
+    const nid = +g[1];
+    const n = await env.DB.prepare('SELECT l_extra FROM novels WHERE id=? AND is_live=1 AND hidden=0').bind(nid).first();
+    if (!n) return fail('الرواية غير موجودة', 404);
+    const x = extraOf(n.l_extra);
+    const key = x.pdfKey ? String(x.pdfKey) : ('pdf/' + nid + '.pdf');
+    if (!env.TTS_BUCKET) return fail('التخزين مش متفعّل', 503);
+    const tk = await pdfVerify(env, url.searchParams.get('k'));
+    let ok = !!(tk && String(tk.n) === String(nid));
+    if (!ok) { try { ok = await hasUnlock(env, request, nid); } catch (e) { ok = false; } }
+    if (!ok) return fail('الملف مقفول — لازم تشتري الرواية الأول', 403);
+    const o = await env.TTS_BUCKET.get(key);
+    if (!o) return fail('مفيش ملف PDF للرواية دي', 404);
+    return new Response(o.body, { status: 200, headers: { ...CORS, 'Content-Type': 'application/pdf', 'Content-Disposition': 'inline; filename="radpad-' + nid + '.pdf"', 'Cache-Control': 'private, no-store' } });
   }
 
   /* ----- الصوت المصري (للمشتركين) ----- */
@@ -4930,6 +4970,20 @@ async function route(request, env) {
     if (path === '/api/admin/users' && m === 'GET') {
       const { results } = await env.DB.prepare('SELECT u.id,u.email,u.name,u.role,u.created_at,u.premium_until,u.last_ip,u.last_seen,(SELECT COUNT(*) FROM novels n WHERE n.user_id=u.id) AS novels FROM users u ORDER BY u.id DESC LIMIT 1000').all();
       return json({ users: results.map((u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, createdAt: u.created_at, premiumUntil: u.premium_until || 0, premium: isPremium(u), novels: u.novels, lastIp: u.last_ip || '', lastSeen: u.last_seen || 0 })) });
+    }
+    if ((g = /^\/api\/admin\/pdf\/(\d+)$/.exec(path)) && m === 'POST') {
+      const nid = +g[1];
+      const n = await env.DB.prepare('SELECT id,l_extra,d_extra FROM novels WHERE id=?').bind(nid).first();
+      if (!n) return fail('الرواية غير موجودة', 404);
+      if (!env.TTS_BUCKET) return fail('التخزين مش متفعّل', 503);
+      const buf = await request.arrayBuffer();
+      if (!buf || buf.byteLength < 100 || buf.byteLength > 60 * 1024 * 1024) return fail('حجم الملف غير مناسب');
+      const key = 'pdf/' + nid + '.pdf';
+      await env.TTS_BUCKET.put(key, buf, { httpMetadata: { contentType: 'application/pdf' } });
+      const up = (raw) => JSON.stringify({ ...parseJson(raw), pdfKey: key });
+      await env.DB.prepare('UPDATE novels SET l_extra=?,d_extra=? WHERE id=?').bind(up(n.l_extra), up(n.d_extra), nid).run();
+      await bumpNvVer(env);
+      return json({ ok: true, key, bytes: buf.byteLength });
     }
     if ((g = /^\/api\/admin\/users\/(\d+)\/delete$/.exec(path)) && m === 'POST') {
       const tid = +g[1];
