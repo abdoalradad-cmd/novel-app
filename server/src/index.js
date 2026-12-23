@@ -3266,9 +3266,9 @@ async function route(request, env) {
     if (await tooMany(env, 'fg:' + ip, 6, 900000) || (email && await tooMany(env, 'fge:' + email, 3, 3600000))) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
     await noteAttempt(env, 'fg:' + ip); if (email) await noteAttempt(env, 'fge:' + email);
     const neutral = () => json({ ok: true }, 200);
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) { await hashPassword('noop-invalid'); return neutral(); }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) { await hashPassword('noop-invalid'); await new Promise((r) => setTimeout(r, 250)); return neutral(); }
     const u = await env.DB.prepare('SELECT id,email FROM users WHERE email=?').bind(email).first();
-    if (!u) { await hashPassword('noop-missing'); return neutral(); }
+    if (!u) { await hashPassword('noop-missing'); await new Promise((r) => setTimeout(r, 250)); return neutral(); }
     const temp = genTempPass(), exp = Date.now() + TEMP_MS;
     await env.DB.prepare('UPDATE users SET pw_temp=?,pw_temp_exp=?,pw_must=1 WHERE id=?').bind(await hashPassword(temp), exp, u.id).run();
     await env.DB.prepare('DELETE FROM pw_resets WHERE uid=? AND sent=0').bind(u.id).run();
