@@ -229,6 +229,28 @@ async function cryptNovel(env, nid) {
   return n;
 }
 const grantKeys = async (env, nid) => { const keys = ['u' + nid, String(nid)]; try { const nr = await env.DB.prepare('SELECT l_extra FROM novels WHERE id=?').bind(nid).first(); const sid = nr ? (extraOf(nr.l_extra).siteId || '') : ''; if (sid) keys.push(sid); } catch (e) {} return keys; };
+/* ---- بوابة الصوت: الفصل المقفول مايتسمعش غير للي دافع ---- */
+async function novelByAnyId(env, nidRaw) {
+  const s = String(nidRaw || '').trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) { const r = await env.DB.prepare('SELECT id,l_extra FROM novels WHERE id=?').bind(+s).first(); if (r) return r; }
+  try {
+    const { results } = await env.DB.prepare("SELECT id,l_extra FROM novels WHERE l_extra LIKE ?").bind('%"siteId":"' + s + '"%').all();
+    if (results && results.length) return results[0];
+  } catch (e) {}
+  return null;
+}
+async function audioLockedFor(env, request, nidRaw, idx) {
+  const i = parseInt(idx, 10); if (!Number.isFinite(i) || i < 0) return true;
+  const n = await novelByAnyId(env, nidRaw);
+  if (!n) return true;
+  const x = extraOf(n.l_extra);
+  const c = await env.DB.prepare("SELECT locked FROM chapters WHERE novel_id=? AND ver='l' AND idx=?").bind(n.id, i).first();
+  const gate = !!(x.lockAll || (c && c.locked));
+  if (!gate) return false;
+  return !(await hasChapUnlock(env, request, n.id, i));
+}
+
 async function hasUnlock(env, request, nid) {
   const t = request.headers.get('X-Unlock');
   if (t) { const p = await readToken(env, t); if (p && p.n === nid) return true; }
@@ -3457,6 +3479,9 @@ async function route(request, env) {
 
   /* ----- بث الصوت بالـRange برابط مؤقت (من غير تحميل الجزء كله قبل التشغيل) ----- */
   if ((g = /^\/api\/tts\/part\/(\d+)\/(\d+)$/.exec(path)) && m === 'GET' && url.searchParams.get('k')) {
+    { const tr = await env.DB.prepare('SELECT nid,idx FROM tts_ch WHERE id=?').bind(+g[1]).first();
+      if (!tr) return fail('الجزء مش موجود', 404);
+      if (await audioLockedFor(env, request, tr.nid, tr.idx)) return fail('الفصل مقفول — لازم تشتري الرواية الأول', 403); }
     const tk = await readToken(env, str(url.searchParams.get('k'), 400));
     if (!tk || !tk.tp || !env.TTS_BUCKET) return fail('الرابط منتهي', 403);
     const rg = request.headers.get('range'); let ext = url.searchParams.get('f') === 'mp3' ? 'mp3' : 'wav';
@@ -3826,6 +3851,7 @@ async function route(request, env) {
     if ((await getTtsConf(env)).hideListen) return fail('الاستماع متوقف مؤقتًا', 403);
     if (!isPremium(user) && !(await getTtsConf(env)).listenAll) return fail('الاستماع لمشتركي Premium', 403);
     const nid = str(url.searchParams.get('nid'), 80), ix = parseInt(url.searchParams.get('idx'), 10);
+    if (await audioLockedFor(env, request, nid, ix)) return fail('الفصل مقفول — لازم تشتري الرواية الأول', 403);
     const c = await env.DB.prepare('SELECT id,status,parts,done,nparts,secs,fmt,LENGTH(text) AS total FROM tts_ch WHERE nid=? AND idx=?').bind(nid, ix).first();
     if (!c) return json({ status: 'none' }, 200, { 'Cache-Control': 'no-store' });
     if (c.status === 'done') return json({ status: 'ready', id: c.id, parts: JSON.parse(c.parts), total: c.total, secs: c.secs, fmt: c.fmt === 'mp3' ? 'mp3' : 'wav' }, 200, { 'Cache-Control': 'private, max-age=300' });
@@ -3839,6 +3865,9 @@ async function route(request, env) {
   }
   if ((g = /^\/api\/tts\/part\/(\d+)\/(\d+)$/.exec(path)) && m === 'GET') {
     if (!isPremium(user) && !(await getTtsConf(env)).listenAll) return fail('الاستماع لمشتركي Premium', 403);
+    { const tr = await env.DB.prepare('SELECT nid,idx FROM tts_ch WHERE id=?').bind(+g[1]).first();
+      if (!tr) return fail('الجزء مش موجود', 404);
+      if (await audioLockedFor(env, request, tr.nid, tr.idx)) return fail('الفصل مقفول — لازم تشتري الرواية الأول', 403); }
     if (!env.TTS_BUCKET) return fail('التخزين مش متفعّل', 503);
     const o = await env.TTS_BUCKET.get('c/' + g[1] + '/' + g[2] + '.wav');
     if (!o) { const o2 = await env.TTS_BUCKET.get('c/' + g[1] + '/' + g[2] + '.mp3'); if (o2) return new Response(o2.body, { status: 200, headers: { ...CORS, 'Content-Type': 'audio/mpeg', 'Cache-Control': 'private, no-store' } }); return fail('الجزء مش موجود', 404); }
