@@ -5376,3 +5376,5 @@ async function notifyNewComment(env, nid, ch, user, text) {
   return fail('غير موجود', 404);
 }
 // admin-wheel-page: 1
+
+// persist-check: letters survive a server deploy (build 2)
