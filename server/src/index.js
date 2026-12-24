@@ -441,7 +441,12 @@ const setSetting = (env, k, v) => { _sc.delete(k); return env.DB.prepare('INSERT
 /* بصمة الروايات للقرّاء: صف واحد صغير في settings بيتزوّد مع أي نشر أو تعديل.
    البولنج بيقرأ الصف ده لوحده (صف واحد) بدل ما يعدّ صفوف novels وchapters كل مرة. */
 const ensureTtsSrc = async (env) => { try { await env.DB.prepare('SELECT src FROM tts_ch LIMIT 1').first(); } catch (e) { try { await env.DB.prepare("ALTER TABLE tts_ch ADD COLUMN src TEXT NOT NULL DEFAULT ''").run(); } catch (e2) {} } };
-const bumpNvVer = (env) => { env.DB.prepare('INSERT INTO settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind('nvver', JSON.stringify(String(Date.now()))).run().catch(() => {}); return fbSignal(env, 'live/novels'); };
+const bumpNvVer = (env) => {
+  const tv = String(Date.now());
+  env.DB.prepare('INSERT INTO settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind('nvver', JSON.stringify(tv)).run().catch(() => {});
+  try { if (env.TTS_BUCKET) env.TTS_BUCKET.put('live/ver.txt', tv).catch(() => {}); } catch (e) {}
+  return fbSignal(env, 'live/novels');
+};
 const DEFAULT_PLANS = [{ id: 'm1', name: 'شهر', months: 1, price: '50', old: '', badge: '' }, { id: 'm6', name: '6 شهور', months: 6, price: '250', old: '300', badge: 'وفّر 17%' }, { id: 'y1', name: 'سنة', months: 12, price: '450', old: '600', badge: 'الأوفر' }];
 function cleanPlans(p) {
   const arr = Array.isArray(p) && p.length ? p : DEFAULT_PLANS, out = [];
@@ -3446,9 +3451,19 @@ async function route(request, env) {
     const holdMs = Math.min(25000, Math.max(5000, Math.floor((+url.searchParams.get('t') || 25) * 1000)));
     const stepMs = 2000;
     const t0 = Date.now();
-    for (;;) {
+    const verNow = async () => {
+      /* رقم التغيير من R2: قراءة رخيصة، ومفيش أي قراءة على D1 وهو مستني */
+      try {
+        if (env.TTS_BUCKET) {
+          const hd = await env.TTS_BUCKET.head('live/ver.txt');
+          if (hd && hd.uploaded) return String(new Date(hd.uploaded).getTime());
+        }
+      } catch (e) {}
       const lr = await env.DB.prepare("SELECT v FROM settings WHERE k='nvver'").first();
-      const v = (lr && lr.v) ? String(lr.v) : '0';
+      return (lr && lr.v) ? String(lr.v) : '0';
+    };
+    for (;;) {
+      const v = await verNow();
       if (!want || v !== want) return json({ v: v, c: want ? 1 : 0 }, 200, { 'Cache-Control': 'no-store' });
       const left = holdMs - (Date.now() - t0);
       if (left <= 0) return json({ v: v, c: 0 }, 200, { 'Cache-Control': 'no-store' });
