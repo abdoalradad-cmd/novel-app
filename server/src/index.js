@@ -441,11 +441,11 @@ const setSetting = (env, k, v) => { _sc.delete(k); return env.DB.prepare('INSERT
 /* بصمة الروايات للقرّاء: صف واحد صغير في settings بيتزوّد مع أي نشر أو تعديل.
    البولنج بيقرأ الصف ده لوحده (صف واحد) بدل ما يعدّ صفوف novels وchapters كل مرة. */
 const ensureTtsSrc = async (env) => { try { await env.DB.prepare('SELECT src FROM tts_ch LIMIT 1').first(); } catch (e) { try { await env.DB.prepare("ALTER TABLE tts_ch ADD COLUMN src TEXT NOT NULL DEFAULT ''").run(); } catch (e2) {} } };
-const bumpNvVer = (env) => {
+const bumpNvVer = async (env) => {
   const tv = String(Date.now());
-  env.DB.prepare('INSERT INTO settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind('nvver', JSON.stringify(tv)).run().catch(() => {});
-  try { if (env.TTS_BUCKET) env.TTS_BUCKET.put('live/ver.txt', tv).catch(() => {}); } catch (e) {}
-  return fbSignal(env, 'live/novels');
+  try { await env.DB.prepare('INSERT INTO settings (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind('nvver', JSON.stringify(tv)).run(); } catch (e) {}
+  try { if (env.TTS_BUCKET) await env.TTS_BUCKET.put('live/ver.txt', tv); } catch (e) {}
+  try { await fbSignal(env, 'live/novels'); } catch (e) {}
 };
 const DEFAULT_PLANS = [{ id: 'm1', name: 'شهر', months: 1, price: '50', old: '', badge: '' }, { id: 'm6', name: '6 شهور', months: 6, price: '250', old: '300', badge: 'وفّر 17%' }, { id: 'y1', name: 'سنة', months: 12, price: '450', old: '600', badge: 'الأوفر' }];
 function cleanPlans(p) {
@@ -3449,7 +3449,7 @@ async function route(request, env) {
   if (path === '/api/live' && m === 'GET') {
     const want = String(url.searchParams.get('v') || '');
     const holdMs = Math.min(25000, Math.max(5000, Math.floor((+url.searchParams.get('t') || 25) * 1000)));
-    const stepMs = 2000;
+    const stepMs = 5000;
     const t0 = Date.now();
     const verNow = async () => {
       /* رقم التغيير من R2: قراءة رخيصة، ومفيش أي قراءة على D1 وهو مستني */
@@ -4014,7 +4014,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     }
     const r = await env.DB.prepare("INSERT INTO pcomments (nid,ch,para,uid,name,avatar,kind,text,emoji,reply_to,fp,status,ts) VALUES (?,?,?,?,?,?," + (isVoteRow ? "'v'" : "'c'") + ",?,'',?,?,'ok',?)")
       .bind(nid, ch, para, user.id, str(user.name, 40) || 'قارئ', str(user.avatar, 400), text, replyTo, str(b.fp, 40), Date.now()).run();
-    await fbSignal(env, 'live/comments/' + nid + '__' + ch); bumpNvVer(env);
+    await fbSignal(env, 'live/comments/' + nid + '__' + ch); await bumpNvVer(env);
     if (isVoteRow) { const st = +(String(text).match(/(\d)\/5/) || [])[1] || 5; await notifyNewVote(env, nid, ch, user, st); }
     else if (replyTo) await notifyNewReply(env, nid, ch, user, replyTo, text);
     else await notifyNewComment(env, nid, ch, user, text);
@@ -4028,10 +4028,10 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     nid = await canonNid(env, nid);
     if (!['like', 'love', 'laugh', 'wow', 'sad', 'fire'].includes(emoji)) return fail('إيموجي غير صحيح');
     const ex = await env.DB.prepare("SELECT id FROM pcomments WHERE nid=? AND ch=? AND para=? AND uid=? AND kind='e' AND emoji=? AND status='ok'").bind(nid, ch, para, user.id, emoji).first();
-    if (ex) { await env.DB.prepare("UPDATE pcomments SET status='del' WHERE id=?").bind(ex.id).run(); await fbSignal(env, 'live/comments/' + nid + '__' + ch); bumpNvVer(env); return json({ ok: true, on: false }); }
+    if (ex) { await env.DB.prepare("UPDATE pcomments SET status='del' WHERE id=?").bind(ex.id).run(); await fbSignal(env, 'live/comments/' + nid + '__' + ch); await bumpNvVer(env); return json({ ok: true, on: false }); }
     await env.DB.prepare("INSERT INTO pcomments (nid,ch,para,uid,name,avatar,kind,text,emoji,reply_to,fp,status,ts) VALUES (?,?,?,?,?,?,'e','',?,0,'','ok',?)")
       .bind(nid, ch, para, user.id, str(user.name, 40) || 'قارئ', str(user.avatar, 400), emoji, Date.now()).run();
-    await fbSignal(env, 'live/comments/' + nid + '__' + ch); bumpNvVer(env);
+    await fbSignal(env, 'live/comments/' + nid + '__' + ch); await bumpNvVer(env);
     return json({ ok: true, on: true });
   }
   /* ----- قلب على تعليق: توجل واحد لكل مستخدم ----- */
@@ -4067,7 +4067,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     const qk = kill.map(() => '?').join(',');
     await env.DB.prepare('DELETE FROM pcomments WHERE id IN (' + qk + ')').bind(...kill).run();
     try { await env.DB.prepare('DELETE FROM pc_likes WHERE cid IN (' + qk + ')').bind(...kill).run(); } catch (e) {}
-    await fbSignal(env, 'live/comments/' + row.nid + '__' + row.ch); bumpNvVer(env);
+    await fbSignal(env, 'live/comments/' + row.nid + '__' + row.ch); await bumpNvVer(env);
     return json({ ok: true, removed: kill.length });
   }
 
