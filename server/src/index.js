@@ -3504,7 +3504,7 @@ async function route(request, env) {
       if (want.size && !want.has(sid)) continue;
       const cv = r.d_cover || r.l_cover;
       if (cv && /^https:\/\//i.test(cv)) covers[sid] = cv;
-      if (want.size && r.l_title) meta[sid] = { t: r.l_title, s: x.subtitle || '' };
+      if (want.size && r.l_title) meta[sid] = { t: r.l_title, s: x.subtitle || '', gp: +x.galPrice || 0 };
     }
     return json({ covers, meta }, 200, { 'Cache-Control': 'public, max-age=30' });
   }
