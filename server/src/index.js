@@ -119,6 +119,20 @@ async function trendBump(env, nid, field, d) {
   } catch (e) {}
 }
 
+/* لما تعليق يتمسح من السيرفر: ننقّص عدّاد الرائجة لو ليه صف في cmt_log بنفس (المستخدم، الرواية، الفصل، النص) */
+async function trendCmtDel(env, row) {
+  try {
+    if (!row || row.kind !== 'c') return;
+    const norm = normTxt(String(row.text || ''));
+    if (!norm) return;
+    const keys = await grantKeys(env, row.nid);
+    for (const k of keys) {
+      const m = await env.DB.prepare('SELECT id FROM cmt_log WHERE uid=? AND nid=? AND ch=? AND norm=? LIMIT 1').bind(row.uid, k, row.ch, norm).first();
+      if (m) { await trendBump(env, k, 'c', -1); return; }
+    }
+  } catch (e) {}
+}
+
 /* ---------- ترقية القاعدة تلقائيًا (للقواعد القديمة) ---------- */
 let migrated = false;
 const SCHEMA_V = 9;
@@ -3660,6 +3674,7 @@ async function route(request, env) {
     try { const r = await env.DB.prepare('SELECT nid, COUNT(*) AS n FROM cmt_log GROUP BY nid').all(); out.trend_old_cmts = meta(r); out.trend_old_cmts_groups = (r.results || []).length; } catch (e) {}
     try { const r = await env.DB.prepare('SELECT nid, cmts, votes FROM trend_counts ORDER BY (votes + cmts) DESC, seq ASC LIMIT 300').all(); out.trend_new = meta(r); } catch (e) {}
     try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM trend_counts').first(); out.trend_counts_rows = r ? r.n : null; } catch (e) {}
+    try { const r = await env.DB.prepare('SELECT nid, cmts, votes, seq FROM trend_counts WHERE nid=?').bind(k).first(); out.trend_row = r || null; } catch (e) {}
     return json(out, 200, { 'Cache-Control': 'no-store' });
   }
   if (path === '/api/reads' && m === 'POST') {
@@ -4143,7 +4158,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
   }
   if (path === '/api/pc/del' && m === 'POST') {
     const b = await body(request, 500), id = Math.floor(+b.id || 0);
-    const row = await env.DB.prepare('SELECT uid,nid,ch FROM pcomments WHERE id=?').bind(id).first();
+    const row = await env.DB.prepare('SELECT uid,nid,ch,text,kind FROM pcomments WHERE id=?').bind(id).first();
     if (!row) return fail('مش موجود', 404);
     let can = row.uid === user.id || user.role === 'admin';
     if (!can) {
@@ -4152,11 +4167,13 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     }
     if (!can) return fail('مش تعليقك', 403);
     /* حذف نهائي من السيرفر: التعليق + ردوده + لايكاتهم */
-    const kids = await env.DB.prepare('SELECT id FROM pcomments WHERE reply_to=?').bind(id).all();
-    const kill = [id].concat((kids.results || []).map((r) => r.id));
+    const kids = await env.DB.prepare('SELECT id,uid,nid,ch,text,kind FROM pcomments WHERE reply_to=?').bind(id).all();
+    const killRows = [row].concat(kids.results || []);
+    const kill = killRows.map((r) => r.id);
     const qk = kill.map(() => '?').join(',');
     await env.DB.prepare('DELETE FROM pcomments WHERE id IN (' + qk + ')').bind(...kill).run();
     try { await env.DB.prepare('DELETE FROM pc_likes WHERE cid IN (' + qk + ')').bind(...kill).run(); } catch (e) {}
+    for (const kr of killRows) { await trendCmtDel(env, kr); }
     await fbSignal(env, 'live/comments/' + row.nid + '__' + row.ch); await bumpNvVer(env);
     return json({ ok: true, removed: kill.length });
   }
