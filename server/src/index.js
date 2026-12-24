@@ -2972,7 +2972,8 @@ async function engageTick(env) {
     try { await env.DB.prepare('INSERT INTO bcast (title,text,url,ts) VALUES (?,?,?,?)').bind(tp[0], tp[1], '', now).run(); await env.DB.prepare('DELETE FROM bcast WHERE id NOT IN (SELECT id FROM bcast ORDER BY ts DESC LIMIT 60)').run(); } catch (e) {}
     if (env.FCM_SA) { try { await sendPush(env, tp[0], tp[1], '', 'all'); } catch (e) {} }
   }
-  if (cf.gone && env.FCM_SA && hr >= 10 && hr < 22) {
+  if (cf.gone && env.FCM_SA && hr >= 10 && hr < 22 && now - (st.gone || 0) >= 3600000) { // مسح كامل لجدول sessions/users: مرة كل ساعة بدل كل 5 دقايق
+    dirty.gone = now;
     const lim1 = now - cf.d1 * DAYMS, { results } = await env.DB.prepare('SELECT u.id AS id, s.m AS m, g.lvl AS lvl, g.seen AS gs FROM users u JOIN (SELECT uid, MAX(seen) AS m FROM sessions GROUP BY uid) s ON s.uid=u.id LEFT JOIN gone_sent g ON g.uid=u.id WHERE s.m>0 AND s.m<? LIMIT 120').bind(lim1).all();
     for (const r of results) {
       const lvl = now - r.m >= cf.d2 * DAYMS ? 2 : 1;
@@ -4022,7 +4023,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
   if (path === '/api/pc/like' && m === 'POST') {
     const b = await body(request, 300), id = Math.floor(+b.id || 0);
     if (!id) return fail('تعليق غير صحيح');
-    const row = await env.DB.prepare("SELECT id FROM pcomments WHERE id=? AND status='ok'").bind(id).first();
+    const row = await env.DB.prepare("SELECT id,nid,ch FROM pcomments WHERE id=? AND status='ok'").bind(id).first();
     if (!row) return fail('التعليق مش موجود', 404);
     const ex = await env.DB.prepare('SELECT 1 AS x FROM pc_likes WHERE cid=? AND uid=?').bind(id, user.id).first();
     if (ex) await env.DB.prepare('DELETE FROM pc_likes WHERE cid=? AND uid=?').bind(id, user.id).run();
@@ -4031,6 +4032,8 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       await notifyNewLike(env, id, user);
     }
     const n = (await env.DB.prepare('SELECT COUNT(*) AS n FROM pc_likes WHERE cid=?').bind(id).first()).n;
+    /* إشارة لحظية: كل الصفحات المفتوحة تعرف باللايك من غير أي بولنج */
+    try { await fbSignal(env, 'live/comments/' + row.nid + '__' + row.ch); } catch (e) {}
     return json({ ok: true, on: !ex, n: n || 0 });
   }
   if (path === '/api/pc/del' && m === 'POST') {
