@@ -80,19 +80,50 @@ jobs:
         run: |
           printf '\n[triggers]\ncrons = ["* * * * *"]\n' >> wrangler.toml
 
-      - name: Pick uploaded server file (N-index.js becomes src/index.js)
+      - name: Guard: no numbered uploads + contract check
         working-directory: server
         run: |
+          set -e
           shopt -s nullglob
-          for f in src/[0-9]*-index.js src/*new-index*.js; do
-            mv -f "$f" src/index.js
-            echo "using uploaded file: $f"
+          EXTRA=(src/[0-9]*-index.js src/*new-index*.js)
+          if [ ${#EXTRA[@]} -gt 0 ]; then
+            echo "::error::ممنوع رفع ملفات مرقّمة (${EXTRA[*]}). عدّل server/src/index.js مباشرة."
+            exit 1
+          fi
+          node --check src/index.js
+          MISSING=""
+          for m in "spinsUsers" "spinsAll" "wheelTryWin" "blocked: 'other'" "durText"; do
+            grep -qF "$m" src/index.js || MISSING="$MISSING $m"
           done
-          ls -l src/index.js
+          if [ -n "$MISSING" ]; then
+            echo "::error::الملف ناقص علامات معروفة:$MISSING — يبدو إنه مبني على نسخة قديمة. ارفع نسخة مبنية على آخر كوميت."
+            exit 1
+          fi
+          echo "contract ok: $(md5sum src/index.js)"
 
       - name: Deploy worker
         working-directory: server
         run: npx --yes wrangler@4 deploy
+
+      - name: Smoke test after deploy
+        working-directory: server
+        run: |
+          set -e
+          NAME=$(grep -E '^name[[:space:]]*=' wrangler.toml | head -1 | sed -E 's/.*=[[:space:]]*"?([^"[:space:]]+)"?.*/\1/')
+          URL="https://${NAME}.${SUB}.workers.dev/api/wheel/state"
+          echo "smoke: $URL"
+          BODY=""
+          for i in 1 2 3 4 5 6; do
+            BODY=$(curl -s -m 20 "$URL" || true)
+            if echo "$BODY" | jq -e 'has("spinsUsers") and has("spinsAll") and has("playersTotal") and has("links")' >/dev/null 2>&1; then
+              echo "smoke ok"
+              exit 0
+            fi
+            sleep 6
+          done
+          echo "::error::فحص ما بعد النشر فشل — /api/wheel/state مش بيرجّع الحقول المطلوبة. آخر رد:"
+          echo "$BODY" | head -c 600
+          exit 1
 
       - name: Save Firebase key for phone notifications (optional)
         working-directory: server
