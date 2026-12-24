@@ -3241,6 +3241,12 @@ async function wheelState(env, me, ip, dev) {
     const { results: top } = await env.DB.prepare('SELECT w.uid,u.name,u.avatar,COUNT(*) AS n,MAX(w.ts) AS last FROM wheel_boxes w JOIN users u ON u.id=w.uid GROUP BY w.uid ORDER BY n DESC, last ASC LIMIT ?').bind(PW_LIMIT).all();
     const tot = await env.DB.prepare('SELECT COUNT(DISTINCT uid) AS n FROM wheel_boxes').first();
     out.playersTotal = tot ? tot.n : 0;
+    try {
+      const all = await env.DB.prepare('SELECT COUNT(DISTINCT uid) AS n FROM wheel_spins').first();
+      out.spinsUsers = all ? all.n : 0;
+      const spAll = await env.DB.prepare('SELECT COUNT(*) AS n FROM wheel_spins').first();
+      out.spinsAll = spAll ? spAll.n : 0;
+    } catch (e) { out.spinsUsers = 0; out.spinsAll = 0; }
     if (top.length) {
       const ids = top.map((r) => r.uid), ph = ids.map(() => '?').join(',');
       const { results: rows } = await env.DB.prepare('SELECT uid,idx FROM wheel_boxes WHERE uid IN (' + ph + ')').bind(...ids).all();
