@@ -127,6 +127,8 @@ async function ensureSchema(env) {
     "CREATE TABLE IF NOT EXISTS pcomments (id INTEGER PRIMARY KEY AUTOINCREMENT, nid TEXT NOT NULL, ch INTEGER NOT NULL, para INTEGER NOT NULL, uid INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL DEFAULT '', avatar TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'c', text TEXT NOT NULL DEFAULT '', emoji TEXT NOT NULL DEFAULT '', reply_to INTEGER NOT NULL DEFAULT 0, fp TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'ok', ts INTEGER NOT NULL DEFAULT 0)",
     'CREATE INDEX IF NOT EXISTS idx_pc_ch ON pcomments(nid, ch)',
     'CREATE INDEX IF NOT EXISTS idx_pc_uid ON pcomments(uid, ts)',
+    'CREATE TABLE IF NOT EXISTS pc_likes (cid INTEGER NOT NULL, uid INTEGER NOT NULL, ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (cid, uid))',
+    'CREATE INDEX IF NOT EXISTS idx_pcl_cid ON pc_likes(cid)',
     'CREATE INDEX IF NOT EXISTS idx_cmt_norm ON cmt_log(norm)',
     'CREATE INDEX IF NOT EXISTS idx_votes_nid ON pts_votes(nid)',
     'CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, author_id INTEGER NOT NULL, kind TEXT NOT NULL, novel_id INTEGER NOT NULL, title TEXT NOT NULL, ts INTEGER NOT NULL)',
@@ -3775,6 +3777,26 @@ async function notifyNewComment(env, nid, ch, user, text) {
   } catch (e) {}
 }
 
+/* إشعار التصويت: نوعه 'rating' ونصه بيقول تصويت — مش تعليق */
+async function notifyNewVote(env, nid, ch, user, stars) {
+  try {
+    const nidNum = /^\d+$/.test(String(nid)) ? +nid : 0;
+    let nv = null;
+    if (nidNum) nv = await env.DB.prepare('SELECT id,user_id,l_title FROM novels WHERE id=?').bind(nidNum).first();
+    let target = nv ? (nv.user_id || 0) : 0;
+    if (!target) { const adm = await env.DB.prepare("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").first(); if (adm) target = adm.id; }
+    if (!target || target === user.id) return;
+    const who = str(user.name, 40) || 'قارئ';
+    const ref = String(nid) + '#' + ch;
+    const dup = await env.DB.prepare("SELECT 1 FROM notes WHERE uid=? AND kind='rating' AND who=? AND novel_ref=? AND ts>?").bind(target, who, ref, Date.now() - 3600000).first();
+    if (dup) return;
+    const head = '⭐ تصويت جديد على فصلك';
+    const body = who + ' صوّت على «' + (nv ? (nv.l_title || '') : '') + '» — فصل ' + (ch + 1) + ' بـ ' + (stars || 5) + '/5';
+    await env.DB.prepare('INSERT INTO notes (uid,kind,novel_ref,who,title,text,ts) VALUES (?,?,?,?,?,?,?)').bind(target, 'rating', ref, who, head, body, Date.now()).run();
+    try { await sendPush(env, head, body, '', 'u_' + target, ref); } catch (e) {}
+  } catch (e) {}
+}
+
 /* ---------- تعليقات الفقرات: قراءة عامة ---------- */
   if (path === '/api/pc' && m === 'GET') {
     let nid = str(url.searchParams.get('nid'), 64); const ch = Math.max(0, Math.min(9999, Math.floor(+url.searchParams.get('ch') || 0)));
@@ -3803,7 +3825,22 @@ async function notifyNewComment(env, nid, ch, user, text) {
     /* نفس قص الكتابة بالظبط (0..6000) علشان التعليق اللي بيتحفظ على 6000 يتقري برضه */
     const args = hasPara ? [nid, ch, Math.max(0, Math.min(PARA_CAP, Math.floor(+para)))] : [nid, ch];
     const { results } = await env.DB.prepare(q).bind(...args).all();
-    return json({ items: results.map((r) => ({ id: r.id, para: r.para, uid: r.uid, name: r.name, avatar: r.avatar, kind: r.kind, text: r.text, emoji: r.emoji, replyTo: r.reply_to, ts: r.ts })) }, 200, { 'Cache-Control': 'no-store' });
+    /* لايكات القلوب على التعليقات (عدد + هل أنا عامل لايك) */
+    const lk = {}, my = {};
+    const ids = results.map((r) => r.id);
+    if (ids.length) {
+      const qs = ids.map(() => '?').join(',');
+      try {
+        const { results: ls } = await env.DB.prepare('SELECT cid, COUNT(*) AS n FROM pc_likes WHERE cid IN (' + qs + ') GROUP BY cid').bind(...ids).all();
+        ls.forEach((r) => { lk[r.cid] = r.n; });
+        let u = null; try { u = await authUser(env, request); } catch (e) { u = null; }
+        if (u) {
+          const { results: ms } = await env.DB.prepare('SELECT cid FROM pc_likes WHERE uid=? AND cid IN (' + qs + ')').bind(u.id, ...ids).all();
+          ms.forEach((r) => { my[r.cid] = 1; });
+        }
+      } catch (e) {}
+    }
+    return json({ items: results.map((r) => ({ id: r.id, para: r.para, uid: r.uid, name: r.name, avatar: r.avatar, kind: r.kind, text: r.text, emoji: r.emoji, replyTo: r.reply_to, ts: r.ts, likes: lk[r.id] || 0, liked: !!my[r.id] })) }, 200, { 'Cache-Control': 'no-store' });
   }
 
   /* ----- كل ما بعد كده يحتاج تسجيل دخول ----- */
@@ -3914,7 +3951,8 @@ async function notifyNewComment(env, nid, ch, user, text) {
     const r = await env.DB.prepare("INSERT INTO pcomments (nid,ch,para,uid,name,avatar,kind,text,emoji,reply_to,fp,status,ts) VALUES (?,?,?,?,?,?," + (isVoteRow ? "'v'" : "'c'") + ",?,'',?,?,'ok',?)")
       .bind(nid, ch, para, user.id, str(user.name, 40) || 'قارئ', str(user.avatar, 400), text, replyTo, str(b.fp, 40), Date.now()).run();
     await fbSignal(env, 'live/comments/' + nid + '__' + ch); bumpNvVer(env);
-    if (!isVoteRow) await notifyNewComment(env, nid, ch, user, text);
+    if (isVoteRow) { const st = +(String(text).match(/(\d)\/5/) || [])[1] || 5; await notifyNewVote(env, nid, ch, user, st); }
+    else await notifyNewComment(env, nid, ch, user, text);
     return json({ ok: true, id: r.meta.last_row_id, vote: isVoteRow });
   }
   if (path === '/api/pc/react' && m === 'POST') {
@@ -3930,6 +3968,18 @@ async function notifyNewComment(env, nid, ch, user, text) {
       .bind(nid, ch, para, user.id, str(user.name, 40) || 'قارئ', str(user.avatar, 400), emoji, Date.now()).run();
     await fbSignal(env, 'live/comments/' + nid + '__' + ch); bumpNvVer(env);
     return json({ ok: true, on: true });
+  }
+  /* ----- قلب على تعليق: توجل واحد لكل مستخدم ----- */
+  if (path === '/api/pc/like' && m === 'POST') {
+    const b = await body(request, 300), id = Math.floor(+b.id || 0);
+    if (!id) return fail('تعليق غير صحيح');
+    const row = await env.DB.prepare("SELECT id FROM pcomments WHERE id=? AND status='ok'").bind(id).first();
+    if (!row) return fail('التعليق مش موجود', 404);
+    const ex = await env.DB.prepare('SELECT 1 AS x FROM pc_likes WHERE cid=? AND uid=?').bind(id, user.id).first();
+    if (ex) await env.DB.prepare('DELETE FROM pc_likes WHERE cid=? AND uid=?').bind(id, user.id).run();
+    else await env.DB.prepare('INSERT OR IGNORE INTO pc_likes (cid,uid,ts) VALUES (?,?,?)').bind(id, user.id, Date.now()).run();
+    const n = (await env.DB.prepare('SELECT COUNT(*) AS n FROM pc_likes WHERE cid=?').bind(id).first()).n;
+    return json({ ok: true, on: !ex, n: n || 0 });
   }
   if (path === '/api/pc/del' && m === 'POST') {
     const b = await body(request, 500), id = Math.floor(+b.id || 0);
