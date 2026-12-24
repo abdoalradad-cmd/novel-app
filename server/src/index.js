@@ -4158,7 +4158,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
   }
   if (path === '/api/pc/del' && m === 'POST') {
     const b = await body(request, 500), id = Math.floor(+b.id || 0);
-    const row = await env.DB.prepare('SELECT uid,nid,ch,text,kind FROM pcomments WHERE id=?').bind(id).first();
+    const row = await env.DB.prepare('SELECT id,uid,nid,ch,text,kind FROM pcomments WHERE id=?').bind(id).first();
     if (!row) return fail('مش موجود', 404);
     let can = row.uid === user.id || user.role === 'admin';
     if (!can) {
