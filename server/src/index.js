@@ -73,6 +73,7 @@ async function readToken(env, token) {
 }
 /* ----- حد الأجهزة: المجاني جهاز واحد، البريميوم 3، الأدمن مفتوح. الجهاز بيبعت X-Device ----- */
 const SESS_TTL = 10 * 86400000, LIVE_MS = 210000, MAX_DEV_ACCTS = 2, devMsgs = new WeakMap();
+const durText = (h) => { h = Math.round(+h || 0); if (h === 1) return 'ساعة واحدة'; if (h === 2) return 'ساعتين'; if (h >= 3 && h <= 10) return h + ' ساعات'; return h + ' ساعة'; };
 const devOf = (request) => { const d = request.headers.get('X-Device') || ''; return /^[A-Za-z0-9_-]{8,64}$/.test(d) ? d : ''; };
 const devBlockMsg = (u) => ((u.role === 'admin' || (u.premium_until || 0) > Date.now()) ? 'لا يمكنك الدخول، الحساب قيد التسجيل على 3 أجهزة' : 'لا يمكنك الدخول، الحساب قيد التسجيل على جهاز آخر');
 async function devEnter(env, u, dev) { // true = مسموح
@@ -3938,7 +3939,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     if (c.ipLock && ip && ip !== 'x') {
       const q = dev ? 'SELECT uid,ts FROM wheel_spins WHERE uid<>? AND ts>? AND (ip=? OR dev=?) ORDER BY ts DESC LIMIT 1' : 'SELECT uid,ts FROM wheel_spins WHERE uid<>? AND ts>? AND ip=? ORDER BY ts DESC LIMIT 1';
       const row = dev ? await env.DB.prepare(q).bind(user.id, now - winMs, ip, dev).first() : await env.DB.prepare(q).bind(user.id, now - winMs, ip).first();
-      if (row) return json({ error: 'أنت لفيت بحساب تاني خلال الـ12 ساعة دي، متحاولش تغش!', blocked: 'other', nextAt: row.ts + winMs, left: Math.max(0, row.ts + winMs - now) }, 409);
+      if (row) return json({ error: 'أنت لفيت بحساب تاني خلال آخر ' + durText(c.hours) + '، متحاولش تغش!', blocked: 'other', nextAt: row.ts + winMs, left: Math.max(0, row.ts + winMs - now) }, 409);
     }
     const used = await env.DB.prepare('UPDATE wheel_tickets SET used=1 WHERE t=? AND used=0 AND exp>?').bind(tk, now).run();
     if (!(used && used.meta && used.meta.changes)) return fail('اللفة دي اتستخدمت خلاص', 409);
