@@ -3797,6 +3797,26 @@ async function notifyNewVote(env, nid, ch, user, stars) {
   } catch (e) {}
 }
 
+/* إشعار اللايك: بيوصل لصاحب التعليق اللي اتلايك عليه، نوعه 'like' ومش كومنت */
+async function notifyNewLike(env, cid, user) {
+  try {
+    const c = await env.DB.prepare("SELECT uid,nid,ch,text FROM pcomments WHERE id=? AND status='ok'").bind(cid).first();
+    if (!c || !c.uid || c.uid === user.id) return;
+    const nidNum = /^\d+$/.test(String(c.nid)) ? +c.nid : 0;
+    let nv = null;
+    if (nidNum) nv = await env.DB.prepare('SELECT l_title FROM novels WHERE id=?').bind(nidNum).first();
+    const who = str(user.name, 40) || 'قارئ';
+    const ref = String(c.nid) + '#' + c.ch;
+    const dup = await env.DB.prepare("SELECT 1 FROM notes WHERE uid=? AND kind='like' AND who=? AND novel_ref=? AND ts>?").bind(c.uid, who, ref, Date.now() - 1800000).first();
+    if (dup) return;
+    const head = '❤️ لايك على تعليقك';
+    const snip = String(c.text || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    const body = who + ' عمل لايك على تعليقك في «' + (nv ? (nv.l_title || '') : '') + '» — فصل ' + (+c.ch + 1) + (snip ? ': ' + snip : '');
+    await env.DB.prepare('INSERT INTO notes (uid,kind,novel_ref,who,title,text,ts) VALUES (?,?,?,?,?,?,?)').bind(c.uid, 'like', ref, who, head, body, Date.now()).run();
+    try { await sendPush(env, head, body, '', 'u_' + c.uid, ref); } catch (e) {}
+  } catch (e) {}
+}
+
 /* إشعار الرد: بيوصل لصاحب التعليق الأصلي، نوعه 'reply' ومش كومنت */
 async function notifyNewReply(env, nid, ch, user, parentId, text) {
   try {
@@ -4006,7 +4026,10 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     if (!row) return fail('التعليق مش موجود', 404);
     const ex = await env.DB.prepare('SELECT 1 AS x FROM pc_likes WHERE cid=? AND uid=?').bind(id, user.id).first();
     if (ex) await env.DB.prepare('DELETE FROM pc_likes WHERE cid=? AND uid=?').bind(id, user.id).run();
-    else await env.DB.prepare('INSERT OR IGNORE INTO pc_likes (cid,uid,ts) VALUES (?,?,?)').bind(id, user.id, Date.now()).run();
+    else {
+      await env.DB.prepare('INSERT OR IGNORE INTO pc_likes (cid,uid,ts) VALUES (?,?,?)').bind(id, user.id, Date.now()).run();
+      await notifyNewLike(env, id, user);
+    }
     const n = (await env.DB.prepare('SELECT COUNT(*) AS n FROM pc_likes WHERE cid=?').bind(id).first()).n;
     return json({ ok: true, on: !ex, n: n || 0 });
   }
