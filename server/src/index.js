@@ -432,7 +432,7 @@ function cleanNovel(b) {
     icon: ICONS.includes(b.icon) ? b.icon : 'fa-book', allowSharing: b.allowSharing !== false, paper: !!b.paper, password, lockAll, lockPdf: b.lockPdf !== false };
   if (chs.some((c) => c.release)) extra.rel = chs.map((c) => c.release);
   if (b.siteId) extra.siteId = str(b.siteId, 80);
-  extra.price = (lockAll || anyLocked || extra.pdfUrl) ? cleanPrice(b.price) : 0; extra.oldPrice = extra.price && cleanPrice(b.oldPrice) > extra.price ? cleanPrice(b.oldPrice) : 0;
+  extra.galPrice = (b.galPrice === false || b.galPrice == null || b.galPrice === '') ? 0 : cleanPrice(b.galPrice); extra.price = (lockAll || anyLocked || extra.pdfUrl) ? cleanPrice(b.price) : 0; extra.oldPrice = extra.price && cleanPrice(b.oldPrice) > extra.price ? cleanPrice(b.oldPrice) : 0;
   return { title, author: str(b.author, LIM.author).trim(), genre: str(b.genre, LIM.genre).trim() || 'عام',
     tags, synopsis: str(b.synopsis, LIM.synopsis), cover: cleanUrl(b.cover), extra: JSON.stringify(extra), chapters: chs };
 }
@@ -484,7 +484,7 @@ const cleanPrice = (v) => { const n = parseFloat(String(v == null ? '' : v).repl
 function extraOf(raw) {
   const x = parseJson(raw);
   return { subtitle: x.subtitle || '', novelStatus: x.novelStatus || 'مستمرة', promoUrl: x.promoUrl || '', pdfUrl: x.pdfUrl || '', grad: GRADS.includes(x.grad) ? x.grad : GRADS[0],
-    icon: ICONS.includes(x.icon) ? x.icon : 'fa-book', allowSharing: x.allowSharing !== false, paper: !!x.paper, password: x.password || '', lockAll: !!x.lockAll, lockPdf: x.lockPdf !== false, pdfKey: String(x.pdfKey || ''), price: cleanPrice(x.price), oldPrice: cleanPrice(x.oldPrice), siteId: x.siteId || '', rel: Array.isArray(x.rel) ? x.rel.slice(0, 2000).map((n) => +n || 0) : [] };
+    icon: ICONS.includes(x.icon) ? x.icon : 'fa-book', allowSharing: x.allowSharing !== false, paper: !!x.paper, password: x.password || '', lockAll: !!x.lockAll, lockPdf: x.lockPdf !== false, pdfKey: String(x.pdfKey || ''), galPrice: cleanPrice(x.galPrice), price: cleanPrice(x.price), oldPrice: cleanPrice(x.oldPrice), siteId: x.siteId || '', rel: Array.isArray(x.rel) ? x.rel.slice(0, 2000).map((n) => +n || 0) : [] };
 }
 function myNovelRow(r) {
   return { id: r.id, status: r.status, isLive: !!r.is_live, hidden: !!r.hidden, rejectReason: r.reject_reason, updatedAt: r.updated_at, publishedAt: r.published_at,
@@ -3560,7 +3560,7 @@ async function route(request, env) {
     return json({ novels: results.map((r) => {
       const x = extraOf(r.l_extra);
       return { id: r.id, siteId: x.siteId || '', title: r.l_title, subtitle: x.subtitle, author: r.l_author || r.owner, genre: r.l_genre, tags: parseTags(r.l_tags),
-        synopsis: r.l_synopsis, cover: r.l_cover, novelStatus: x.novelStatus, promoUrl: x.promoUrl, pdfUrl: (x.pdfUrl && !(x.lockPdf !== false && (x.lockAll || chapLocked[r.id]))) ? x.pdfUrl : '', grad: x.grad, icon: x.icon, allowSharing: x.allowSharing, paper: !!x.paper, price: x.price, oldPrice: x.oldPrice, locked: !!x.lockAll, pdfLocked: !!(x.pdfUrl && x.lockPdf !== false && (x.lockAll || chapLocked[r.id])),
+        synopsis: r.l_synopsis, cover: r.l_cover, novelStatus: x.novelStatus, promoUrl: x.promoUrl, pdfUrl: (x.pdfUrl && !(x.lockPdf !== false && (x.lockAll || chapLocked[r.id]))) ? x.pdfUrl : '', grad: x.grad, icon: x.icon, allowSharing: x.allowSharing, paper: !!x.paper, galPrice: x.galPrice || 0, price: x.price, oldPrice: x.oldPrice, locked: !!x.lockAll, pdfLocked: !!(x.pdfUrl && x.lockPdf !== false && (x.lockAll || chapLocked[r.id])),
         publishedAt: r.published_at, owner: r.owner, uid: r.user_id, wheel: _wid && r.id === _wid ? 1 : 0, chapters: (byNovel[r.id] || []).map((c, i) => (x.rel[i] ? { ...c, release: x.rel[i] } : c)) };
     }) }, 200, { 'Cache-Control': 'public, max-age=60' });
   }
@@ -5364,6 +5364,24 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       await setSetting(env, 'premium', { whatsapp: str(b.whatsapp, 25).replace(/[^0-9+]/g, ''), defaultPrice: str(b.defaultPrice, 60).trim(), message: str(b.message, 300).trim(), prices,
         plans: b.plans ? cleanPlans(b.plans) : old0.plans, methods: b.methods ? cleanMethods(b.methods, b.whatsapp) : old0.methods, features: Array.isArray(b.features) ? cleanFeatures(b.features) : old0.features });
       return json({ ok: true, info: await getPremiumInfo(env) });
+    }
+    if (path === '/api/admin/novel-price' && m === 'POST') {
+      /* سعر الرواية في المعرض: بيتحفظ لوحده في extra من غير ما يلمس أي حقل تاني */
+      const b = await body(request, 2000);
+      const sid = str(b.siteId, 80).trim(), numId = Math.floor(+b.id || 0);
+      const price = (b.on === false) ? 0 : (b.price == null || b.price === '' ? 0 : cleanPrice(b.price));
+      let row = null;
+      if (numId) row = await env.DB.prepare('SELECT id,l_extra,d_extra FROM novels WHERE id=?').bind(numId).first();
+      if (!row && sid) {
+        const r0 = await env.DB.prepare('SELECT id,l_extra,d_extra FROM novels WHERE l_extra LIKE ? LIMIT 1').bind('%"siteId":"' + sid.replace(/[%_"\\]/g, '') + '"%').first();
+        if (r0 && String(extraOf(r0.l_extra).siteId || '') === sid) row = r0;
+      }
+      if (!row) return fail('الرواية غير موجودة', 404);
+      const ml = parseJson(row.l_extra), md = parseJson(row.d_extra);
+      ml.galPrice = price; md.galPrice = price;
+      await env.DB.prepare('UPDATE novels SET l_extra=?,d_extra=?,updated_at=? WHERE id=?').bind(JSON.stringify(ml), JSON.stringify(md), Date.now(), row.id).run();
+      await bumpNvVer(env);
+      return json({ ok: true, id: row.id, galPrice: price });
     }
     if (path === '/api/admin/site-novels/import' && m === 'POST') {
       const b = await body(request), n = cleanNovel(b), sid = str(b.siteId, 80).trim();
