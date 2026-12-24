@@ -81,7 +81,7 @@ jobs:
         run: |
           printf '\n[triggers]\ncrons = ["* * * * *"]\n' >> wrangler.toml
 
-      - name: Guard: no numbered uploads + contract check
+      - name: Guard - no numbered uploads and contract check
         working-directory: server
         run: |
           set -e
