@@ -103,9 +103,25 @@ const withOwner = async (env, o) => { o.owner = o.role === 'admin' && (await own
 const isPremium = (u) => !!u && (u.role === 'admin' || (u.premium_until || 0) > Date.now());
 const userOut = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, premium: isPremium(u), premiumUntil: u.role === 'admin' ? FOREVER : (u.premium_until || 0), avatar: u.avatar || '', bio: u.bio || '', links: linksOf(u.links) });
 
+/* ---------- عدّاد الرائجة: بيتزوّد +1 مع كل تعليق/تصويت بدل تجميع الجدولين كل مرة ---------- */
+async function trendBump(env, nid, field, d) {
+  try {
+    if (!nid) return;
+    const col = field === 'v' ? 'votes' : 'cmts';
+    const upd = await env.DB.prepare('UPDATE trend_counts SET ' + col + ' = MAX(0, ' + col + ' + ?) WHERE nid=?').bind(d, nid).run();
+    if (upd && upd.meta && upd.meta.changes) { globalThis.__trend = null; return; }
+    if (d < 0) { globalThis.__trend = null; return; }
+    const mx = await env.DB.prepare('SELECT COALESCE(MAX(seq),0) AS s FROM trend_counts').first();
+    const sq = ((mx && mx.s) || 0) + 1;
+    if (field === 'v') await env.DB.prepare('INSERT INTO trend_counts (nid,cmts,votes,seq) VALUES (?,0,?,?) ON CONFLICT(nid) DO UPDATE SET votes=MAX(0,votes+?)').bind(nid, Math.max(0, d), sq, d).run();
+    else await env.DB.prepare('INSERT INTO trend_counts (nid,cmts,votes,seq) VALUES (?,?,0,?) ON CONFLICT(nid) DO UPDATE SET cmts=MAX(0,cmts+?)').bind(nid, Math.max(0, d), sq, d).run();
+    globalThis.__trend = null;
+  } catch (e) {}
+}
+
 /* ---------- ترقية القاعدة تلقائيًا (للقواعد القديمة) ---------- */
 let migrated = false;
-const SCHEMA_V = 8;
+const SCHEMA_V = 9;
 async function ensureSchema(env) {
   if (migrated) return;
   try { const r = await env.DB.prepare("SELECT v FROM settings WHERE k='schema_v'").first(); if (r && r.v && JSON.parse(r.v).v === SCHEMA_V) { migrated = true; return; } } catch (e) {}
@@ -125,6 +141,7 @@ async function ensureSchema(env) {
     /* عدّاد قراءات كل فصل: بيتزوّد مع أول قراءة للزائر للفصل ده، فقراءة الأعداد بقت عشرات الصفوف بدل مسح read_seen */
     'CREATE TABLE IF NOT EXISTS ch_reads (nid TEXT NOT NULL, ch INTEGER NOT NULL, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (nid, ch))',
     'CREATE INDEX IF NOT EXISTS idx_ch_reads_nid ON ch_reads(nid)',
+    'CREATE TABLE IF NOT EXISTS trend_counts (nid TEXT PRIMARY KEY, cmts INTEGER NOT NULL DEFAULT 0, votes INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0)',
     "CREATE TABLE IF NOT EXISTS cmt_log (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, nid TEXT NOT NULL, ch INTEGER NOT NULL, norm TEXT NOT NULL DEFAULT '', day TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL DEFAULT 0, elig INTEGER NOT NULL DEFAULT 0, awarded INTEGER NOT NULL DEFAULT 0)",
     'CREATE INDEX IF NOT EXISTS idx_cmt_uid ON cmt_log(uid, day)',
     'CREATE INDEX IF NOT EXISTS idx_cmt_nid ON cmt_log(nid)',
@@ -204,6 +221,25 @@ async function ensureSchema(env) {
         await env.DB.prepare('INSERT INTO ch_reads (nid, ch, n) SELECT k, ch, COUNT(*) FROM read_seen GROUP BY k, ch ON CONFLICT(nid, ch) DO UPDATE SET n=excluded.n').run();
       }
       await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('ch_reads_seed',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(JSON.stringify({ v: Date.now() })).run();
+    }
+  } catch (e) {}
+  /* تعبئة عدّاد trend_counts مرة واحدة، بنفس ترتيب الاستعلام القديم بالحرف (تصويتات الأول ثم تعليقات) */
+  try {
+    const seed = await env.DB.prepare("SELECT v FROM settings WHERE k='trend_seed'").first();
+    let done = false; try { done = !!(seed && JSON.parse(seed.v).v); } catch (e) {}
+    if (!done) {
+      const c0 = await env.DB.prepare('SELECT COUNT(*) AS n FROM trend_counts').first();
+      if (!(c0 && c0.n)) {
+        const o = {}, order = [];
+        try { const { results: vs } = await env.DB.prepare('SELECT nid, COUNT(*) AS n FROM pts_votes GROUP BY nid').all(); vs.forEach((r) => { if (!o[r.nid]) { o[r.nid] = { v: 0, c: 0 }; order.push(r.nid); } o[r.nid].v = r.n; }); } catch (e) {}
+        try { const { results: cs } = await env.DB.prepare('SELECT nid, COUNT(*) AS n FROM cmt_log GROUP BY nid').all(); cs.forEach((r) => { if (!o[r.nid]) { o[r.nid] = { v: 0, c: 0 }; order.push(r.nid); } o[r.nid].c = r.n; }); } catch (e) {}
+        for (let i = 0; i < order.length; i += 20) {
+          const part = order.slice(i, i + 20), ph = [], vals = [];
+          part.forEach((nid, j) => { const x = o[nid]; ph.push('(?,?,?,?)'); vals.push(nid, x.c, x.v, i + j + 1); });
+          try { await env.DB.prepare('INSERT INTO trend_counts (nid,cmts,votes,seq) VALUES ' + ph.join(',') + ' ON CONFLICT(nid) DO NOTHING').bind(...vals).run(); } catch (e) {}
+        }
+      }
+      await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('trend_seed',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(JSON.stringify({ v: Date.now() })).run();
     }
   } catch (e) {}
   try { await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('schema_v',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(JSON.stringify({ v: SCHEMA_V })).run(); } catch (e) {}
@@ -3572,10 +3608,11 @@ async function route(request, env) {
   if (path === '/api/trending' && m === 'GET') { // الرائجة: مجموع التصويت + التعليقات لكل رواية (مخزّنة 5 دقايق في الذاكرة لتقليل القراءات)
     const hit = globalThis.__trend;
     if (hit && Date.now() - hit.t < 300000) return json(hit.v, 200, { 'Cache-Control': 'public, max-age=120' });
-    const o = {};
-    try { const { results: vs } = await env.DB.prepare('SELECT nid, COUNT(*) AS n FROM pts_votes GROUP BY nid').all(); vs.forEach((r) => { (o[r.nid] = o[r.nid] || { v: 0, c: 0 }).v = r.n; }); } catch (e) {}
-    try { const { results: cs } = await env.DB.prepare('SELECT nid, COUNT(*) AS n FROM cmt_log GROUP BY nid').all(); cs.forEach((r) => { (o[r.nid] = o[r.nid] || { v: 0, c: 0 }).c = r.n; }); } catch (e) {}
-    const top = Object.entries(o).sort((x, y) => (y[1].v + y[1].c) - (x[1].v + x[1].c)).slice(0, 300), out = {}; top.forEach(([k, v]) => { out[k] = v; });
+    const out = {};
+    try {
+      const { results } = await env.DB.prepare('SELECT nid, cmts, votes FROM trend_counts ORDER BY (votes + cmts) DESC, seq ASC LIMIT 300').all();
+      (results || []).forEach((r) => { out[r.nid] = { v: r.votes, c: r.cmts }; });
+    } catch (e) {}
     const val = { scores: out }; globalThis.__trend = { t: Date.now(), v: val };
     return json(val, 200, { 'Cache-Control': 'public, max-age=120' });
   }
@@ -3619,6 +3656,10 @@ async function route(request, env) {
     try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM attempts WHERE ts<?').bind(Date.now() - 86400000).all(); out.old_att_scan = meta(r); } catch (e) {}
     try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM attempts WHERE k=? AND ts<?').bind('rdip:x', Date.now() - 86400000).all(); out.new_att_scan = meta(r); } catch (e) {}
     try { const r = await env.DB.prepare('SELECT k,n FROM reads ORDER BY n DESC LIMIT 1000').all(); out.reads_list = meta(r); } catch (e) {}
+    try { const r = await env.DB.prepare('SELECT nid, COUNT(*) AS n FROM pts_votes GROUP BY nid').all(); out.trend_old_votes = meta(r); out.trend_old_votes_groups = (r.results || []).length; } catch (e) {}
+    try { const r = await env.DB.prepare('SELECT nid, COUNT(*) AS n FROM cmt_log GROUP BY nid').all(); out.trend_old_cmts = meta(r); out.trend_old_cmts_groups = (r.results || []).length; } catch (e) {}
+    try { const r = await env.DB.prepare('SELECT nid, cmts, votes FROM trend_counts ORDER BY (votes + cmts) DESC, seq ASC LIMIT 300').all(); out.trend_new = meta(r); } catch (e) {}
+    try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM trend_counts').first(); out.trend_counts_rows = r ? r.n : null; } catch (e) {}
     return json(out, 200, { 'Cache-Control': 'no-store' });
   }
   if (path === '/api/reads' && m === 'POST') {
@@ -4171,6 +4212,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     const mm = /^u(\d+)$/.exec(nid); if (!why && mm) { const nv = await env.DB.prepare('SELECT user_id FROM novels WHERE id=?').bind(+mm[1]).first(); if (nv && nv.user_id === user.id) why = 'مفيش نقاط على رواياتك'; }
     const elig = why ? 0 : 1;
     const ins = await env.DB.prepare('INSERT INTO cmt_log (uid,nid,ch,norm,day,ts,elig,awarded) VALUES (?,?,?,?,?,?,?,0)').bind(user.id, nid, ch, norm, day, Date.now(), elig).run();
+    try { await trendBump(env, nid, 'c', 1); } catch (e) {}
     let pts = 0, hint = why;
     if (elig) {
       pts = await awardCmt(env, user.id, ins.meta.last_row_id); if (!pts) hint = 'وصلت للحد اليومي للنقاط (3 مرات في اليوم)';
@@ -4289,6 +4331,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       const ch = Number.isInteger(+b.chapter) ? Math.max(-1, Math.min(9999, +b.chapter)) : -1;
       const ins = await env.DB.prepare('INSERT OR IGNORE INTO pts_votes (voter,nid,ch,ts) VALUES (?,?,?,?)').bind(user.id, ref, ch, Date.now()).run();
       if (ins && ins.meta && ins.meta.changes) {
+        try { await trendBump(env, ref, 'v', 1); } catch (e) {}
         await env.DB.prepare('UPDATE users SET points=ROUND(points+?,1) WHERE id=?').bind(PT_PER_VOTE, target).run();
         try { await walAward(env, user.id, 'vote', ref + '|' + ch); } catch (e) {}
       }
@@ -5529,6 +5572,8 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       if (t.role === 'admin') return fail('مينفعش تمسح حساب أدمن', 403);
       const owner = await env.DB.prepare("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").first();
       if (owner && t.id === owner.id) return fail('ده الأدمن الأساسي ومينفعش يتمسح', 403);
+      let trendVotes = [];
+      try { const { results: tv } = await env.DB.prepare('SELECT nid, COUNT(*) AS n FROM pts_votes WHERE voter=? GROUP BY nid').bind(tid).all(); trendVotes = tv || []; } catch (e) {}
       const dels = [
         ['DELETE FROM orders WHERE user_id=?', tid],
         ['DELETE FROM purchases WHERE user_id=?', tid],
@@ -5548,6 +5593,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       ];
       const done = [];
       for (const [sql, v] of dels) { try { const r = await env.DB.prepare(sql).bind(v).run(); done.push(sql.split(' ')[2] + '=' + ((r.meta && r.meta.changes) || 0)); } catch (e) { done.push(sql.split(' ')[2] + '=skip'); } }
+      for (const r of trendVotes) { try { await trendBump(env, r.nid, 'v', -r.n); } catch (e) {} }
       return json({ ok: true, id: t.id, email: t.email, name: t.name, done });
     }
     if ((g = /^\/api\/admin\/users\/(\d+)\/role$/.exec(path)) && m === 'POST') {
