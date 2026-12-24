@@ -426,7 +426,7 @@ function cleanNovel(b) {
   if (total > LIM.totalChars) throw new Error('حجم النص كبير جدًا');
   const password = str(b.password, LIM.pass).trim();
   const lockAll = !!b.lockAll, anyLocked = chs.some((c) => c.locked);
-  if ((lockAll || anyLocked) && !password) throw new Error('اكتب باسورد القفل أو شيل القفل');
+  /* القفل بقى بالشراء (قرار 22 ديسمبر): مفيش باسورد قفل في أي مسار حفظ */
   const extra = { subtitle: str(b.subtitle, LIM.subtitle).trim(), novelStatus: b.novelStatus === 'مكتملة' ? 'مكتملة' : 'مستمرة',
     promoUrl: cleanUrl(b.promoUrl), pdfUrl: cleanUrl(b.pdfUrl), grad: GRADS.includes(b.grad) ? b.grad : GRADS[0],
     icon: ICONS.includes(b.icon) ? b.icon : 'fa-book', allowSharing: b.allowSharing !== false, paper: !!b.paper, password, lockAll, lockPdf: b.lockPdf !== false };
