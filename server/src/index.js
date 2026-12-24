@@ -4160,6 +4160,15 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     items.sort((a, b) => b.ts - a.ts);
     return json({ items: items.slice(0, 60) });
   }
+  /* مسح إشعار واحد من السيرفر (زرار السلّة في قايمة الإشعارات) */
+  if (path === '/api/me/notes/del' && m === 'POST') {
+    const b = await body(request, 300), id = Math.floor(+b.id || 0);
+    if (!id) return fail('إشعار غير صحيح');
+    const r = user.role === 'admin'
+      ? await env.DB.prepare('DELETE FROM notes WHERE id=?').bind(id).run()
+      : await env.DB.prepare('DELETE FROM notes WHERE id=? AND uid=?').bind(id, user.id).run();
+    return json({ ok: true, removed: (r.meta && r.meta.changes) || 0 });
+  }
   /* ----- إشعار للكاتب لما حد يعلّق أو يقيّم ----- */
   if (path === '/api/notify' && m === 'POST') {
     const b = await body(request);
