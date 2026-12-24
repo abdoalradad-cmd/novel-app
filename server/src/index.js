@@ -104,7 +104,7 @@ const userOut = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, 
 
 /* ---------- ترقية القاعدة تلقائيًا (للقواعد القديمة) ---------- */
 let migrated = false;
-const SCHEMA_V = 6;
+const SCHEMA_V = 7;
 async function ensureSchema(env) {
   if (migrated) return;
   try { const r = await env.DB.prepare("SELECT v FROM settings WHERE k='schema_v'").first(); if (r && r.v && JSON.parse(r.v).v === SCHEMA_V) { migrated = true; return; } } catch (e) {}
