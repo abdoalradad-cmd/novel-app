@@ -3212,6 +3212,23 @@ async function wheelWinners(env) {
   const { results } = await env.DB.prepare('SELECT rank,uid,name,avatar,ts FROM wheel_winners ORDER BY rank ASC LIMIT 10').all();
   return results.map((r) => ({ rank: r.rank, uid: r.uid, name: r.name, avatar: r.avatar || '', ts: r.ts }));
 }
+/* الفوز: كل المربعات مليانة + شروط الفوز التلاتة متأكدة (القرار هنا على السيرفر) */
+async function wheelTryWin(env, c, uid, name, avatar) {
+  try {
+    const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM wheel_boxes WHERE uid=?').bind(uid).first();
+    if ((cnt ? cnt.n : 0) < c.boxes.length) return 0;
+    const { results: gs } = await env.DB.prepare('SELECT k,sig FROM wheel_gate WHERE uid=?').bind(uid).all();
+    const gm = {}; gs.forEach((r) => { gm[r.k] = r.sig; });
+    if (gm.profile !== whSig(c.profileUrl) || gm.page !== whSig(c.pageUrl) || gm.post !== whSig(c.postUrl)) return 0;
+    const ins = await env.DB.prepare('INSERT INTO wheel_winners (uid,rank,name,avatar,ts) SELECT ?, COALESCE(MAX(rank),0)+1, ?, ?, ? FROM wheel_winners WHERE (SELECT COUNT(*) FROM wheel_winners) < ? AND NOT EXISTS (SELECT 1 FROM wheel_winners WHERE uid=?)').bind(uid, name, avatar || '', Date.now(), c.maxWinners, uid).run();
+    if (!(ins && ins.meta && ins.meta.changes)) return 0;
+    const rr = await env.DB.prepare('SELECT rank FROM wheel_winners WHERE uid=?').bind(uid).first();
+    const won = (rr && rr.rank) || 0;
+    await notifyUser(env, uid, '🎉 مبروك! كسبت في مسابقة «' + c.title + '»', 'جمعت كل حروف العنوان وكملت شروط الفوز، وكنت رقم ' + won + ' في الفايزين. الإدارة هتتواصل معاك لتسليم الجايزة.', 'wheel');
+    await notifyAdmins(env, 'مسابقة', '🏆 فايز جديد في مسابقة البكرة', name + ' جمع كل الحروف وكمل الشروط ووصل رقم ' + won + ' في الفايزين.', 'wheel');
+    return won;
+  } catch (e) { return 0; }
+}
 async function wheelState(env, me, ip, dev) {
   const c = await wheelConf(env), wins = await wheelWinners(env), now = Date.now();
   const out = { on: !!c.on, novel: await wheelNovelId(env, c), title: c.title, letters: c.boxes.map((ch, i) => ({ i, ch, got: false })), wheel: c.letters,
@@ -3224,6 +3241,12 @@ async function wheelState(env, me, ip, dev) {
     const { results: top } = await env.DB.prepare('SELECT w.uid,u.name,u.avatar,COUNT(*) AS n,MAX(w.ts) AS last FROM wheel_boxes w JOIN users u ON u.id=w.uid GROUP BY w.uid ORDER BY n DESC, last ASC LIMIT ?').bind(PW_LIMIT).all();
     const tot = await env.DB.prepare('SELECT COUNT(DISTINCT uid) AS n FROM wheel_boxes').first();
     out.playersTotal = tot ? tot.n : 0;
+    try {
+      const all = await env.DB.prepare('SELECT COUNT(DISTINCT uid) AS n FROM wheel_spins').first();
+      out.spinsUsers = all ? all.n : 0;
+      const spAll = await env.DB.prepare('SELECT COUNT(*) AS n FROM wheel_spins').first();
+      out.spinsAll = spAll ? spAll.n : 0;
+    } catch (e) { out.spinsUsers = 0; out.spinsAll = 0; }
     if (top.length) {
       const ids = top.map((r) => r.uid), ph = ids.map(() => '?').join(',');
       const { results: rows } = await env.DB.prepare('SELECT uid,idx FROM wheel_boxes WHERE uid IN (' + ph + ')').bind(...ids).all();
@@ -3253,8 +3276,6 @@ async function wheelState(env, me, ip, dev) {
   let nextAt = last ? last.ts + winMs : 0, blocked = '';
   if (!c.on) blocked = 'off';
   else if (out.stopped) blocked = 'done';
-  else if (!c.ready) blocked = 'notready';
-  else if (gate.profile !== 'ok' || gate.page !== 'ok' || gate.post !== 'ok') blocked = 'gate';
   else if (nextAt > now) blocked = 'wait';
   if (!blocked && c.ipLock && ip && ip !== 'x') {
     const q = dev ? 'SELECT uid,ts FROM wheel_spins WHERE uid<>? AND ts>? AND (ip=? OR dev=?) ORDER BY ts DESC LIMIT 1' : 'SELECT uid,ts FROM wheel_spins WHERE uid<>? AND ts>? AND ip=? ORDER BY ts DESC LIMIT 1';
@@ -3268,7 +3289,9 @@ async function wheelState(env, me, ip, dev) {
     await env.DB.prepare('INSERT INTO wheel_tickets (t,uid,exp,used) VALUES (?,?,?,0)').bind(ticket, me.id, now + 180000).run();
     await env.DB.prepare('DELETE FROM wheel_tickets WHERE uid=? AND exp<?').bind(me.id, now - 60000).run();
   }
-  out.me = { id: me.id, name: me.name, have: filled.size, need: c.boxes.length, gate, blocked, nextAt, left: Math.max(0, nextAt - now), ticket };
+  const gateOk = !!(gate.profile === 'ok' && gate.page === 'ok' && gate.post === 'ok');
+  out.me = { id: me.id, name: me.name, have: filled.size, need: c.boxes.length, gate, gateOk, blocked, nextAt, left: Math.max(0, nextAt - now), ticket,
+    full: filled.size >= c.boxes.length, ready: c.ready };
   return out;
 }
 
@@ -3794,7 +3817,8 @@ async function notifyNewComment(env, nid, ch, user, text) {
     const map = { profile: c.profileUrl, page: c.pageUrl, post: c.postUrl };
     if (!map[k]) return fail('ده مش من شروط المسابقة', 400);
     await env.DB.prepare('INSERT INTO wheel_gate (uid,k,sig,ts) VALUES (?,?,?,?) ON CONFLICT(uid,k) DO UPDATE SET sig=excluded.sig, ts=excluded.ts').bind(user.id, k, whSig(map[k]), Date.now()).run();
-    return json({ ok: true, k, ...(await wheelState(env, user, ip, devOf(request))) }, 200, { 'Cache-Control': 'no-store' });
+    const wonNow = await wheelTryWin(env, c, user.id, user.name, user.avatar || '');
+    return json({ ok: true, k, won: wonNow, ...(await wheelState(env, user, ip, devOf(request))) }, 200, { 'Cache-Control': 'no-store' });
   }
   if (path === '/api/wheel/spin' && m === 'POST') {
     if (await tooMany(env, 'whs:' + ip, 60, 3600000)) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
@@ -3802,14 +3826,6 @@ async function notifyNewComment(env, nid, ch, user, text) {
     if (!c.on) return fail('المسابقة مش شغالة دلوقتي', 403);
     const wins0 = await wheelWinners(env);
     if (wins0.length >= c.maxWinners) return fail('المسابقة خلصت — كسب ' + c.maxWinners + ' خلاص', 409);
-    if (!c.ready) return fail('المسابقة لسه مش جاهزة — الأدمن لسه محددش روابط المتابعة', 409);
-    const { results: gs } = await env.DB.prepare('SELECT k,sig FROM wheel_gate WHERE uid=?').bind(user.id).all();
-    const gm = {}; gs.forEach((r) => { gm[r.k] = r.sig; });
-    const miss = [];
-    if (gm.profile !== whSig(c.profileUrl)) miss.push('متابعة البروفايل');
-    if (gm.page !== whSig(c.pageUrl)) miss.push('متابعة البيدج');
-    if (gm.post !== whSig(c.postUrl)) miss.push('لايك بوست المسابقة');
-    if (miss.length) return fail('لازم تكمل شروط المسابقة الأول: ' + miss.join(' + '), 403);
     if (!tk) return fail('اطلب اللفة الأول', 400);
     const t = await env.DB.prepare('SELECT uid,exp,used FROM wheel_tickets WHERE t=?').bind(tk).first();
     if (!t || t.uid !== user.id) return fail('لفة غير صحيحة — حدّث الصفحة وجرّب تاني', 400);
@@ -3841,20 +3857,15 @@ async function notifyNewComment(env, nid, ch, user, text) {
     const ops = [env.DB.prepare('INSERT INTO wheel_spins (uid,ip,dev,result,letter,ts) VALUES (?,?,?,?,?,?)').bind(user.id, ip, dev, result, letter, now)];
     if (result === 'letter') ops.push(env.DB.prepare('INSERT OR IGNORE INTO wheel_boxes (uid,idx,letter,ts) VALUES (?,?,?,?)').bind(user.id, boxIdx, letter, now));
     await env.DB.batch(ops);
-    let won = 0;
+    let won = 0, pendingWin = false;
     if (result === 'letter') {
-      const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM wheel_boxes WHERE uid=?').bind(user.id).first();
-      if ((cnt ? cnt.n : 0) >= c.boxes.length) {
-        const ins = await env.DB.prepare('INSERT INTO wheel_winners (uid,rank,name,avatar,ts) SELECT ?, COALESCE(MAX(rank),0)+1, ?, ?, ? FROM wheel_winners WHERE (SELECT COUNT(*) FROM wheel_winners) < ? AND NOT EXISTS (SELECT 1 FROM wheel_winners WHERE uid=?)').bind(user.id, user.name, user.avatar || '', now, c.maxWinners, user.id).run();
-        if (ins && ins.meta && ins.meta.changes) {
-          const rr = await env.DB.prepare('SELECT rank FROM wheel_winners WHERE uid=?').bind(user.id).first();
-          won = (rr && rr.rank) || 0;
-          await notifyUser(env, user.id, '🎉 مبروك! كسبت في مسابقة «' + c.title + '»', 'جمعت كل حروف العنوان وكنت رقم ' + won + ' في الفايزين. الإدارة هتتواصل معاك لتسليم الجايزة.', 'wheel');
-          await notifyAdmins(env, 'مسابقة', '🏆 فايز جديد في مسابقة البكرة', user.name + ' جمع كل حروف العنوان ووصل رقم ' + won + ' في الفايزين.', 'wheel');
-        }
+      won = await wheelTryWin(env, c, user.id, user.name, user.avatar || '');
+      if (!won) {
+        const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM wheel_boxes WHERE uid=?').bind(user.id).first();
+        if ((cnt ? cnt.n : 0) >= c.boxes.length) pendingWin = true;
       }
     }
-    return json({ ok: true, result, letter, won, ...(await wheelState(env, user, ip, dev)) }, 200, { 'Cache-Control': 'no-store' });
+    return json({ ok: true, result, letter, won, pendingWin, ...(await wheelState(env, user, ip, dev)) }, 200, { 'Cache-Control': 'no-store' });
   }
   /* ----- رفع صورة (غلاف/بروفايل/إثبات تحويل/خبر) على R2: بيرجّع رابط بيفتح الصورة مباشرة ----- */
   if (path === '/api/img' && m === 'POST') {
@@ -5377,3 +5388,5 @@ async function notifyNewComment(env, nid, ch, user, text) {
   return fail('غير موجود', 404);
 }
 // admin-wheel-page: 1
+
+// persist-check: letters survive a server deploy (build 2)
