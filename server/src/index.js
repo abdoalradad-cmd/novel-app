@@ -105,7 +105,7 @@ const userOut = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, 
 
 /* ---------- ترقية القاعدة تلقائيًا (للقواعد القديمة) ---------- */
 let migrated = false;
-const SCHEMA_V = 7;
+const SCHEMA_V = 8;
 async function ensureSchema(env) {
   if (migrated) return;
   try { const r = await env.DB.prepare("SELECT v FROM settings WHERE k='schema_v'").first(); if (r && r.v && JSON.parse(r.v).v === SCHEMA_V) { migrated = true; return; } } catch (e) {}
@@ -122,6 +122,9 @@ async function ensureSchema(env) {
     'CREATE TABLE IF NOT EXISTS reads (k TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0)',
     'CREATE TABLE IF NOT EXISTS read_seen (h TEXT NOT NULL, k TEXT NOT NULL, ch INTEGER NOT NULL, ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (h, k, ch))',
     'CREATE INDEX IF NOT EXISTS idx_rs_k ON read_seen(k, ch)',
+    /* عدّاد قراءات كل فصل: بيتزوّد مع أول قراءة للزائر للفصل ده، فقراءة الأعداد بقت عشرات الصفوف بدل مسح read_seen */
+    'CREATE TABLE IF NOT EXISTS ch_reads (nid TEXT NOT NULL, ch INTEGER NOT NULL, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (nid, ch))',
+    'CREATE INDEX IF NOT EXISTS idx_ch_reads_nid ON ch_reads(nid)',
     "CREATE TABLE IF NOT EXISTS cmt_log (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, nid TEXT NOT NULL, ch INTEGER NOT NULL, norm TEXT NOT NULL DEFAULT '', day TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL DEFAULT 0, elig INTEGER NOT NULL DEFAULT 0, awarded INTEGER NOT NULL DEFAULT 0)",
     'CREATE INDEX IF NOT EXISTS idx_cmt_uid ON cmt_log(uid, day)',
     'CREATE INDEX IF NOT EXISTS idx_cmt_nid ON cmt_log(nid)',
@@ -191,6 +194,18 @@ async function ensureSchema(env) {
   for (const q of ['CREATE TABLE IF NOT EXISTS pw_resets (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, email TEXT NOT NULL DEFAULT \'\', temp TEXT NOT NULL DEFAULT \'\', exp INTEGER NOT NULL DEFAULT 0, ip TEXT NOT NULL DEFAULT \'\', ua TEXT NOT NULL DEFAULT \'\', created_ts INTEGER NOT NULL DEFAULT 0, sent INTEGER NOT NULL DEFAULT 0, sent_ts INTEGER NOT NULL DEFAULT 0)',
     'CREATE INDEX IF NOT EXISTS idx_pwr_sent ON pw_resets(sent, exp)']) { try { await env.DB.prepare(q).run(); } catch (e) {} }
   }
+  /* تعبئة عدّاد ch_reads مرة واحدة من read_seen (لو الجدول لسه فاضي) */
+  try {
+    const seed = await env.DB.prepare("SELECT v FROM settings WHERE k='ch_reads_seed'").first();
+    let done = false; try { done = !!(seed && JSON.parse(seed.v).v); } catch (e) {}
+    if (!done) {
+      const c0 = await env.DB.prepare('SELECT COUNT(*) AS n FROM ch_reads').first();
+      if (!(c0 && c0.n)) {
+        await env.DB.prepare('INSERT INTO ch_reads (nid, ch, n) SELECT k, ch, COUNT(*) FROM read_seen GROUP BY k, ch ON CONFLICT(nid, ch) DO UPDATE SET n=excluded.n').run();
+      }
+      await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('ch_reads_seed',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(JSON.stringify({ v: Date.now() })).run();
+    }
+  } catch (e) {}
   try { await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('schema_v',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(JSON.stringify({ v: SCHEMA_V })).run(); } catch (e) {}
   /* بذرة عدّاد «من البداية»: بنسجّل معرّفات الأجهزة اللي في visits مرة واحدة (للتكرار بس، من غير أي بيانات حساب)
      وبنحفظ أول يوم اتسجلت فيه الزيارات كإعداد صغير، قبل ما التنظيف اليومي يمسح الأيام القديمة */
@@ -314,7 +329,9 @@ async function hasChapUnlock(env, request, nid, idx) {
 /* ---------- حماية من التكرار ---------- */
 async function tooMany(env, key, max, windowMs) {
   const now = Date.now();
-  await env.DB.prepare('DELETE FROM attempts WHERE ts < ?').bind(now - 86400000).run();
+  /* مسح محدود بالمفتاح اللي بنفحصه بس (بيستخدم idx_attempts(k,ts)) — كان بيمسح الجدول كله كل نداء.
+     التنظيف الشامل بقى مرة كل ساعة من الـcron. */
+  try { await env.DB.prepare('DELETE FROM attempts WHERE k=? AND ts < ?').bind(key, now - 86400000).run(); } catch (e) {}
   const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM attempts WHERE k=? AND ts>?').bind(key, now - windowMs).first();
   return (r && r.n) >= max;
 }
@@ -3174,6 +3191,14 @@ export default {
       try { await ttsNotifyTick(env); } catch (e) {}
       try { await engageTick(env); } catch (e) {}
       try { await releasesTick(env); } catch (e) {}
+      /* تنظيف جدول المحاولات مرة كل ساعة (بدل مسحه مع كل طلب) — بمفتاح منفصل عن صيانة الـ10 دقايق */
+      try {
+        const at = (await getSetting(env, 'att_t')) || {};
+        if (!at.t || Date.now() - at.t > 3600000) {
+          await env.DB.prepare('DELETE FROM attempts WHERE ts<?').bind(Date.now() - 86400000).run();
+          await setSetting(env, 'att_t', { t: Date.now() });
+        }
+      } catch (e) {}
       if (due) {
         try { await env.DB.prepare('DELETE FROM sessions WHERE seen<?').bind(Date.now() - 40 * 86400000).run(); } catch (e) {}
         try { await env.DB.prepare('DELETE FROM notes WHERE ts<?').bind(Date.now() - 30 * 86400000).run(); } catch (e) {}
@@ -3560,8 +3585,13 @@ async function route(request, env) {
     if (!/^[A-Za-z0-9_-]{1,60}$/.test(k)) return fail('مفتاح غير صحيح');
     const ck = 'chreads:' + k, hit = globalThis.__chreads && globalThis.__chreads[ck];
     if (hit && Date.now() - hit.t < 60000) return json(hit.v, 200, { 'Cache-Control': 'public, max-age=60' });
-    const { results } = await env.DB.prepare('SELECT ch, COUNT(*) AS n FROM read_seen WHERE k=? GROUP BY ch').bind(k).all();
-    const o = {}; results.forEach((r) => { o[r.ch] = r.n; });
+    /* من عدّاد ch_reads (صفوف قليلة) — ولو الفصل لسه مالوش عدّاد نرجع للمصدر القديم مرة واحدة */
+    let o = {};
+    try { const cr = await env.DB.prepare('SELECT ch, n FROM ch_reads WHERE nid=?').bind(k).all(); (cr.results || []).forEach((r) => { o[r.ch] = r.n; }); } catch (e) { o = {}; }
+    if (!Object.keys(o).length) {
+      const { results } = await env.DB.prepare('SELECT ch, COUNT(*) AS n FROM read_seen WHERE k=? GROUP BY ch').bind(k).all();
+      results.forEach((r) => { o[r.ch] = r.n; });
+    }
     const val = { k, ch: o, epoch: ((await getSetting(env, 'reads_epoch')) || {}).t || 0 };
     globalThis.__chreads = globalThis.__chreads || {}; globalThis.__chreads[ck] = { t: Date.now(), v: val };
     return json(val, 200, { 'Cache-Control': 'public, max-age=60' });
@@ -3574,6 +3604,23 @@ async function route(request, env) {
     const val = { reads: o, epoch: ((await getSetting(env, 'reads_epoch')) || {}).t || 0 }; globalThis.__reads = { t: Date.now(), v: val };
     return json(val, 200, { 'Cache-Control': 'public, max-age=60' });
   }
+  /* تشخيص مؤقت (أدمن فقط): كام صف بتقرا كل طريقة — للمقارنة قبل/بعد */
+  if (path === '/api/admin/d1probe' && m === 'GET') {
+    const me = request.headers.get('Authorization') ? await authUser(env, request) : null;
+    if (!me || me.role !== 'admin') return fail('غير مصرح', 403);
+    const k = String(url.searchParams.get('k') || '27').slice(0, 60);
+    const out = {};
+    const meta = (r) => (r && r.meta) ? { rows_read: r.meta.rows_read, rows_written: r.meta.rows_written } : null;
+    try { const r = await env.DB.prepare('SELECT ch, COUNT(*) AS n FROM read_seen WHERE k=? GROUP BY ch').bind(k).all(); out.old_chreads = meta(r); } catch (e) { out.old_chreads = { err: String(e.message || e).slice(0, 80) }; }
+    try { const r = await env.DB.prepare('SELECT ch, n FROM ch_reads WHERE nid=?').bind(k).all(); out.new_chreads = meta(r); } catch (e) { out.new_chreads = { err: String(e.message || e).slice(0, 80) }; }
+    try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM read_seen').first(); out.read_seen_rows = r ? r.n : null; } catch (e) {}
+    try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM ch_reads').first(); out.ch_reads_rows = r ? r.n : null; } catch (e) {}
+    try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM attempts').first(); out.attempts_rows = r ? r.n : null; } catch (e) {}
+    try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM attempts WHERE ts<?').bind(Date.now() - 86400000).all(); out.old_att_scan = meta(r); } catch (e) {}
+    try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM attempts WHERE k=? AND ts<?').bind('rdip:x', Date.now() - 86400000).all(); out.new_att_scan = meta(r); } catch (e) {}
+    try { const r = await env.DB.prepare('SELECT k,n FROM reads ORDER BY n DESC LIMIT 1000').all(); out.reads_list = meta(r); } catch (e) {}
+    return json(out, 200, { 'Cache-Control': 'no-store' });
+  }
   if (path === '/api/reads' && m === 'POST') {
     const b = await body(request, 2000), k = str(b.k, 60), ch = Number.isInteger(+b.ch) ? Math.max(0, Math.min(9999, +b.ch)) : -1;
     if (!/^[A-Za-z0-9_-]{1,60}$/.test(k) || ch < 0) return fail('مفتاح غير صحيح');
@@ -3583,6 +3630,7 @@ async function route(request, env) {
     globalThis.__reads = null;
     await noteAttempt(env, 'rdip:' + ip);
     await env.DB.prepare('INSERT INTO reads (k,n) VALUES (?,1) ON CONFLICT(k) DO UPDATE SET n=n+1').bind(k).run();
+    try { await env.DB.prepare('INSERT INTO ch_reads (nid,ch,n) VALUES (?,?,1) ON CONFLICT(nid,ch) DO UPDATE SET n=n+1').bind(k, ch).run(); } catch (e) {}
     return json({ ok: true });
   }
   if (path === '/api/authors' && m === 'GET') {
