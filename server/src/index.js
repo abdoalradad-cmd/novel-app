@@ -4193,11 +4193,21 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
   }
   if (path === '/api/me/feed' && m === 'GET') {
     const adm = await env.DB.prepare("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").first();
-    const { results } = await env.DB.prepare(`SELECT e.id,e.kind,e.author_id,e.novel_id,e.title,e.ts,u.name AS author FROM events e JOIN users u ON u.id=e.author_id
+    const { results } = await env.DB.prepare(`SELECT e.id,e.kind,e.author_id,e.novel_id,e.title,e.ts,u.name AS author,u.avatar AS aav FROM events e JOIN users u ON u.id=e.author_id
       WHERE (e.author_id IN (SELECT author_id FROM follows WHERE follower_id=?) OR e.author_id=?) AND e.author_id<>? ORDER BY e.ts DESC LIMIT 40`).bind(user.id, adm ? adm.id : 0, user.id).all();
     const { results: nts } = await env.DB.prepare('SELECT id,kind,novel_ref,who,title,text,ts FROM notes WHERE uid=? ORDER BY ts DESC LIMIT 40').bind(user.id).all();
-    const items = results.map((e) => ({ id: e.id, kind: e.kind, authorId: e.author_id, author: e.author, novelId: e.novel_id, title: e.title, ts: e.ts }))
-      .concat(nts.map((n) => ({ id: 'n' + n.id, kind: n.kind, novelRef: n.novel_ref, author: n.who, title: n.title, text: n.text, ts: n.ts })));
+    /* صورة صاحب الإشعار: بنجيبها بالاسم مرة واحدة لكل الأسماء اللي في الصفحة */
+    const avBy = {};
+    try {
+      const names = Array.from(new Set(nts.map((n) => String(n.who || '')).filter(Boolean)));
+      if (names.length) {
+        const qs = names.map(() => '?').join(',');
+        const { results: us } = await env.DB.prepare('SELECT name,avatar FROM users WHERE name IN (' + qs + ')').bind(...names).all();
+        us.forEach((u) => { if (u.avatar) avBy[u.name] = u.avatar; });
+      }
+    } catch (e) {}
+    const items = results.map((e) => ({ id: e.id, kind: e.kind, authorId: e.author_id, author: e.author, avatar: e.aav || '', novelId: e.novel_id, title: e.title, ts: e.ts }))
+      .concat(nts.map((n) => ({ id: 'n' + n.id, kind: n.kind, novelRef: n.novel_ref, author: n.who, avatar: avBy[n.who] || '', title: n.title, text: n.text, ts: n.ts })));
     items.sort((a, b) => b.ts - a.ts);
     return json({ items: items.slice(0, 60) });
   }
