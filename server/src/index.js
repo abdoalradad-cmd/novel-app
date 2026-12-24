@@ -3655,28 +3655,6 @@ async function route(request, env) {
     const val = { reads: o, epoch: ((await getSetting(env, 'reads_epoch')) || {}).t || 0 }; globalThis.__reads = { t: Date.now(), v: val };
     return json(val, 200, { 'Cache-Control': 'public, max-age=60' });
   }
-  /* تشخيص مؤقت (أدمن فقط): كام صف بتقرا كل طريقة — للمقارنة قبل/بعد */
-  if (path === '/api/admin/d1probe' && m === 'GET') {
-    const me = request.headers.get('Authorization') ? await authUser(env, request) : null;
-    if (!me || me.role !== 'admin') return fail('غير مصرح', 403);
-    const k = String(url.searchParams.get('k') || '27').slice(0, 60);
-    const out = {};
-    const meta = (r) => (r && r.meta) ? { rows_read: r.meta.rows_read, rows_written: r.meta.rows_written } : null;
-    try { const r = await env.DB.prepare('SELECT ch, COUNT(*) AS n FROM read_seen WHERE k=? GROUP BY ch').bind(k).all(); out.old_chreads = meta(r); } catch (e) { out.old_chreads = { err: String(e.message || e).slice(0, 80) }; }
-    try { const r = await env.DB.prepare('SELECT ch, n FROM ch_reads WHERE nid=?').bind(k).all(); out.new_chreads = meta(r); } catch (e) { out.new_chreads = { err: String(e.message || e).slice(0, 80) }; }
-    try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM read_seen').first(); out.read_seen_rows = r ? r.n : null; } catch (e) {}
-    try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM ch_reads').first(); out.ch_reads_rows = r ? r.n : null; } catch (e) {}
-    try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM attempts').first(); out.attempts_rows = r ? r.n : null; } catch (e) {}
-    try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM attempts WHERE ts<?').bind(Date.now() - 86400000).all(); out.old_att_scan = meta(r); } catch (e) {}
-    try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM attempts WHERE k=? AND ts<?').bind('rdip:x', Date.now() - 86400000).all(); out.new_att_scan = meta(r); } catch (e) {}
-    try { const r = await env.DB.prepare('SELECT k,n FROM reads ORDER BY n DESC LIMIT 1000').all(); out.reads_list = meta(r); } catch (e) {}
-    try { const r = await env.DB.prepare('SELECT nid, COUNT(*) AS n FROM pts_votes GROUP BY nid').all(); out.trend_old_votes = meta(r); out.trend_old_votes_groups = (r.results || []).length; } catch (e) {}
-    try { const r = await env.DB.prepare('SELECT nid, COUNT(*) AS n FROM cmt_log GROUP BY nid').all(); out.trend_old_cmts = meta(r); out.trend_old_cmts_groups = (r.results || []).length; } catch (e) {}
-    try { const r = await env.DB.prepare('SELECT nid, cmts, votes FROM trend_counts ORDER BY (votes + cmts) DESC, seq ASC LIMIT 300').all(); out.trend_new = meta(r); } catch (e) {}
-    try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM trend_counts').first(); out.trend_counts_rows = r ? r.n : null; } catch (e) {}
-    try { const r = await env.DB.prepare('SELECT nid, cmts, votes, seq FROM trend_counts WHERE nid=?').bind(k).first(); out.trend_row = r || null; } catch (e) {}
-    return json(out, 200, { 'Cache-Control': 'no-store' });
-  }
   if (path === '/api/reads' && m === 'POST') {
     const b = await body(request, 2000), k = str(b.k, 60), ch = Number.isInteger(+b.ch) ? Math.max(0, Math.min(9999, +b.ch)) : -1;
     if (!/^[A-Za-z0-9_-]{1,60}$/.test(k) || ch < 0) return fail('مفتاح غير صحيح');
