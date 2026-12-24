@@ -3787,7 +3787,7 @@ async function notifyNewComment(env, nid, ch, user, text) {
       /* إجمالي الفصل من غير أي نصوص: تعليقات، تقييمات، ومجموع النجوم — علشان شريط الفصل يبان من غير ضغط */
       let agg = null;
       if (url.searchParams.get('agg')) {
-        const a = await env.DB.prepare("SELECT SUM(CASE WHEN kind='c' AND text NOT LIKE '★ تقييم%' THEN 1 ELSE 0 END) AS c, SUM(CASE WHEN kind='c' AND text LIKE '★ تقييم%' THEN 1 ELSE 0 END) AS v, SUM(CASE WHEN kind='c' AND text LIKE '★ تقييم%' THEN CAST(substr(text,-3,1) AS INTEGER) ELSE 0 END) AS s FROM pcomments WHERE nid=? AND ch=? AND status='ok'").bind(nid, ch).first();
+        const a = await env.DB.prepare("SELECT SUM(CASE WHEN kind='c' AND text NOT LIKE '★ تقييم%' THEN 1 ELSE 0 END) AS c, SUM(CASE WHEN (kind='v' OR (kind='c' AND text LIKE '★ تقييم%')) THEN 1 ELSE 0 END) AS v, SUM(CASE WHEN (kind='v' OR (kind='c' AND text LIKE '★ تقييم%')) THEN CAST(substr(text,-3,1) AS INTEGER) ELSE 0 END) AS s FROM pcomments WHERE nid=? AND ch=? AND status='ok'").bind(nid, ch).first();
         agg = { c: (a && a.c) || 0, v: (a && a.v) || 0, s: (a && a.s) || 0 };
       }
       const sig = JSON.stringify(agg ? { counts: counts, agg: agg } : counts); let hh = 0;
@@ -3900,7 +3900,9 @@ async function notifyNewComment(env, nid, ch, user, text) {
     if (text.length < 1) return fail('اكتب تعليق');
     if (text.length > 600) return fail('التعليق طويل — 600 حرف كفاية');
     const isAdm = user.role === 'admin';
-    if (!isAdm) {
+    /* التصويت على فصل/فقرة مش تعليق: بيتحفظ بنوعه الخاص، من غير إشعار تعليق ومن غير حد التعليقات اليومي */
+    const isVoteRow = b.vote === true || /^★\s*تقييم/.test(text);
+    if (!isAdm && !isVoteRow) {
       const dn = await env.DB.prepare("SELECT COUNT(*) AS n FROM pcomments WHERE uid=? AND kind='c' AND ts>?").bind(user.id, Date.now() - 86400000).first();
       if ((dn && dn.n) >= 80) return fail('خلّصت تعليقاتك النهارده، ارجع بكرة', 429);
     }
@@ -3909,11 +3911,11 @@ async function notifyNewComment(env, nid, ch, user, text) {
       const par = await env.DB.prepare("SELECT id,para FROM pcomments WHERE id=? AND nid=? AND ch=? AND kind='c' AND status='ok'").bind(replyTo, nid, ch).first();
       if (!par) replyTo = 0; else if (par.para !== para) return fail('الرد لازم يكون على نفس الفقرة');
     }
-    const r = await env.DB.prepare("INSERT INTO pcomments (nid,ch,para,uid,name,avatar,kind,text,emoji,reply_to,fp,status,ts) VALUES (?,?,?,?,?,?,'c',?,'',?,?,'ok',?)")
+    const r = await env.DB.prepare("INSERT INTO pcomments (nid,ch,para,uid,name,avatar,kind,text,emoji,reply_to,fp,status,ts) VALUES (?,?,?,?,?,?," + (isVoteRow ? "'v'" : "'c'") + ",?,'',?,?,'ok',?)")
       .bind(nid, ch, para, user.id, str(user.name, 40) || 'قارئ', str(user.avatar, 400), text, replyTo, str(b.fp, 40), Date.now()).run();
     await fbSignal(env, 'live/comments/' + nid + '__' + ch); bumpNvVer(env);
-    await notifyNewComment(env, nid, ch, user, text);
-    return json({ ok: true, id: r.meta.last_row_id });
+    if (!isVoteRow) await notifyNewComment(env, nid, ch, user, text);
+    return json({ ok: true, id: r.meta.last_row_id, vote: isVoteRow });
   }
   if (path === '/api/pc/react' && m === 'POST') {
     const b = await body(request, 1200), emoji = str(b.emoji, 12);
