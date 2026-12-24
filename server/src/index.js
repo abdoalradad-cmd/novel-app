@@ -3797,6 +3797,25 @@ async function notifyNewVote(env, nid, ch, user, stars) {
   } catch (e) {}
 }
 
+/* إشعار الرد: بيوصل لصاحب التعليق الأصلي، نوعه 'reply' ومش كومنت */
+async function notifyNewReply(env, nid, ch, user, parentId, text) {
+  try {
+    const p = await env.DB.prepare('SELECT uid FROM pcomments WHERE id=?').bind(parentId).first();
+    if (!p || !p.uid || p.uid === user.id) return;
+    const nidNum = /^\d+$/.test(String(nid)) ? +nid : 0;
+    let nv = null;
+    if (nidNum) nv = await env.DB.prepare('SELECT l_title FROM novels WHERE id=?').bind(nidNum).first();
+    const who = str(user.name, 40) || 'قارئ';
+    const ref = String(nid) + '#' + ch;
+    const dup = await env.DB.prepare("SELECT 1 FROM notes WHERE uid=? AND kind='reply' AND who=? AND novel_ref=? AND ts>?").bind(p.uid, who, ref, Date.now() - 1800000).first();
+    if (dup) return;
+    const head = '↩️ رد جديد على تعليقك';
+    const body = who + ' رد على تعليقك في «' + (nv ? (nv.l_title || '') : '') + '» — فصل ' + (ch + 1) + ': ' + String(text).slice(0, 120);
+    await env.DB.prepare('INSERT INTO notes (uid,kind,novel_ref,who,title,text,ts) VALUES (?,?,?,?,?,?,?)').bind(p.uid, 'reply', ref, who, head, body, Date.now()).run();
+    try { await sendPush(env, head, body, '', 'u_' + p.uid, ref); } catch (e) {}
+  } catch (e) {}
+}
+
 /* ---------- تعليقات الفقرات: قراءة عامة ---------- */
   if (path === '/api/pc' && m === 'GET') {
     let nid = str(url.searchParams.get('nid'), 64); const ch = Math.max(0, Math.min(9999, Math.floor(+url.searchParams.get('ch') || 0)));
@@ -3826,7 +3845,7 @@ async function notifyNewVote(env, nid, ch, user, stars) {
     const args = hasPara ? [nid, ch, Math.max(0, Math.min(PARA_CAP, Math.floor(+para)))] : [nid, ch];
     const { results } = await env.DB.prepare(q).bind(...args).all();
     /* لايكات القلوب على التعليقات (عدد + هل أنا عامل لايك) */
-    const lk = {}, my = {};
+    const lk = {}, my = {}, canDel = {};
     const ids = results.map((r) => r.id);
     if (ids.length) {
       const qs = ids.map(() => '?').join(',');
@@ -3838,9 +3857,18 @@ async function notifyNewVote(env, nid, ch, user, stars) {
           const { results: ms } = await env.DB.prepare('SELECT cid FROM pc_likes WHERE uid=? AND cid IN (' + qs + ')').bind(u.id, ...ids).all();
           ms.forEach((r) => { my[r.cid] = 1; });
         }
+        /* مين يقدر يحذف: صاحب التعليق، أو كاتب الرواية، أو الأدمن */
+        let ownerUid = 0;
+        const nidNum2 = /^\d+$/.test(String(nid)) ? +nid : 0;
+        if (nidNum2) { try { const nv2 = await env.DB.prepare('SELECT user_id FROM novels WHERE id=?').bind(nidNum2).first(); if (nv2) ownerUid = nv2.user_id || 0; } catch (e) {} }
+        if (u) {
+          results.forEach((r) => {
+            if (r.uid === u.id || u.role === 'admin' || (ownerUid && ownerUid === u.id)) canDel[r.id] = 1;
+          });
+        }
       } catch (e) {}
     }
-    return json({ items: results.map((r) => ({ id: r.id, para: r.para, uid: r.uid, name: r.name, avatar: r.avatar, kind: r.kind, text: r.text, emoji: r.emoji, replyTo: r.reply_to, ts: r.ts, likes: lk[r.id] || 0, liked: !!my[r.id] })) }, 200, { 'Cache-Control': 'no-store' });
+    return json({ items: results.map((r) => ({ id: r.id, para: r.para, uid: r.uid, name: r.name, avatar: r.avatar, kind: r.kind, text: r.text, emoji: r.emoji, replyTo: r.reply_to, ts: r.ts, likes: lk[r.id] || 0, liked: !!my[r.id], canDel: !!canDel[r.id] })) }, 200, { 'Cache-Control': 'no-store' });
   }
 
   /* ----- كل ما بعد كده يحتاج تسجيل دخول ----- */
@@ -3952,6 +3980,7 @@ async function notifyNewVote(env, nid, ch, user, stars) {
       .bind(nid, ch, para, user.id, str(user.name, 40) || 'قارئ', str(user.avatar, 400), text, replyTo, str(b.fp, 40), Date.now()).run();
     await fbSignal(env, 'live/comments/' + nid + '__' + ch); bumpNvVer(env);
     if (isVoteRow) { const st = +(String(text).match(/(\d)\/5/) || [])[1] || 5; await notifyNewVote(env, nid, ch, user, st); }
+    else if (replyTo) await notifyNewReply(env, nid, ch, user, replyTo, text);
     else await notifyNewComment(env, nid, ch, user, text);
     return json({ ok: true, id: r.meta.last_row_id, vote: isVoteRow });
   }
@@ -3985,10 +4014,20 @@ async function notifyNewVote(env, nid, ch, user, stars) {
     const b = await body(request, 500), id = Math.floor(+b.id || 0);
     const row = await env.DB.prepare('SELECT uid,nid,ch FROM pcomments WHERE id=?').bind(id).first();
     if (!row) return fail('مش موجود', 404);
-    if (row.uid !== user.id && user.role !== 'admin') return fail('مش تعليقك', 403);
-    await env.DB.prepare("UPDATE pcomments SET status='del' WHERE id=?").bind(id).run();
+    let can = row.uid === user.id || user.role === 'admin';
+    if (!can) {
+      const nidNum3 = /^\d+$/.test(String(row.nid)) ? +row.nid : 0;
+      if (nidNum3) { const nv3 = await env.DB.prepare('SELECT user_id FROM novels WHERE id=?').bind(nidNum3).first(); if (nv3 && nv3.user_id === user.id) can = true; }
+    }
+    if (!can) return fail('مش تعليقك', 403);
+    /* حذف نهائي من السيرفر: التعليق + ردوده + لايكاتهم */
+    const kids = await env.DB.prepare('SELECT id FROM pcomments WHERE reply_to=?').bind(id).all();
+    const kill = [id].concat((kids.results || []).map((r) => r.id));
+    const qk = kill.map(() => '?').join(',');
+    await env.DB.prepare('DELETE FROM pcomments WHERE id IN (' + qk + ')').bind(...kill).run();
+    try { await env.DB.prepare('DELETE FROM pc_likes WHERE cid IN (' + qk + ')').bind(...kill).run(); } catch (e) {}
     await fbSignal(env, 'live/comments/' + row.nid + '__' + row.ch); bumpNvVer(env);
-    return json({ ok: true });
+    return json({ ok: true, removed: kill.length });
   }
 
   if (path === '/api/contest/answer' && m === 'POST') {
