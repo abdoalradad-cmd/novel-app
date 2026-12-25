@@ -135,7 +135,7 @@ async function trendCmtDel(env, row) {
 
 /* ---------- ترقية القاعدة تلقائيًا (للقواعد القديمة) ---------- */
 let migrated = false;
-const SCHEMA_V = 9;
+const SCHEMA_V = 10;
 async function ensureSchema(env) {
   if (migrated) return;
   try { const r = await env.DB.prepare("SELECT v FROM settings WHERE k='schema_v'").first(); if (r && r.v && JSON.parse(r.v).v === SCHEMA_V) { migrated = true; return; } } catch (e) {}
@@ -206,6 +206,9 @@ async function ensureSchema(env) {
     "CREATE TABLE IF NOT EXISTS tts_notify_gen (nid TEXT NOT NULL, idx INTEGER NOT NULL, ch_id INTEGER NOT NULL, ts INTEGER NOT NULL DEFAULT 0, res TEXT NOT NULL DEFAULT '', PRIMARY KEY (nid, idx, ch_id))",
     "CREATE TABLE IF NOT EXISTS pts_draws (week TEXT PRIMARY KEY, user_id INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL DEFAULT '', avatar TEXT NOT NULL DEFAULT '', points REAL NOT NULL DEFAULT 0, prize REAL NOT NULL DEFAULT 0, ts INTEGER NOT NULL DEFAULT 0)",
     'CREATE TABLE IF NOT EXISTS purchases (user_id INTEGER NOT NULL, nid TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (user_id, nid))',
+    "CREATE TABLE IF NOT EXISTS reservations (id INTEGER PRIMARY KEY AUTOINCREMENT, novel_id INTEGER NOT NULL, site_id TEXT NOT NULL DEFAULT '', user_id INTEGER NOT NULL DEFAULT 0, author_id INTEGER NOT NULL DEFAULT 0, ntitle TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', whatsapp TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', price REAL NOT NULL DEFAULT 0, shipping REAL NOT NULL DEFAULT 0, total REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'new', seen INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)",
+    'CREATE INDEX IF NOT EXISTS idx_resv_author ON reservations(author_id, seen)',
+    'CREATE INDEX IF NOT EXISTS idx_resv_novel ON reservations(novel_id, created_at)',
     "CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, nid TEXT NOT NULL, ntitle TEXT NOT NULL DEFAULT '', author_id INTEGER NOT NULL DEFAULT 0, price REAL NOT NULL DEFAULT 0, share REAL NOT NULL DEFAULT 0, method TEXT NOT NULL DEFAULT '', sender TEXT NOT NULL DEFAULT '', proof TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', reason TEXT NOT NULL DEFAULT '', paid_out INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, decided_at INTEGER NOT NULL DEFAULT 0)",
     'CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, created_at)',
     'CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at)',
@@ -433,6 +436,7 @@ function cleanNovel(b) {
   if (chs.some((c) => c.release)) extra.rel = chs.map((c) => c.release);
   if (b.siteId) extra.siteId = str(b.siteId, 80);
   extra.galPrice = (b.galPrice === false || b.galPrice == null || b.galPrice === '') ? 0 : cleanPrice(b.galPrice); extra.price = (lockAll || anyLocked || extra.pdfUrl) ? cleanPrice(b.price) : 0; extra.oldPrice = extra.price && cleanPrice(b.oldPrice) > extra.price ? cleanPrice(b.oldPrice) : 0;
+  extra.bookOpen = b.bookOpen ? 1 : 0; extra.shippingFee = cleanPrice(b.shippingFee);
   return { title, author: str(b.author, LIM.author).trim(), genre: str(b.genre, LIM.genre).trim() || 'عام',
     tags, synopsis: str(b.synopsis, LIM.synopsis), cover: cleanUrl(b.cover), extra: JSON.stringify(extra), chapters: chs };
 }
@@ -484,8 +488,11 @@ const cleanPrice = (v) => { const n = parseFloat(String(v == null ? '' : v).repl
 function extraOf(raw) {
   const x = parseJson(raw);
   return { subtitle: x.subtitle || '', novelStatus: x.novelStatus || 'مستمرة', promoUrl: x.promoUrl || '', pdfUrl: x.pdfUrl || '', grad: GRADS.includes(x.grad) ? x.grad : GRADS[0],
-    icon: ICONS.includes(x.icon) ? x.icon : 'fa-book', allowSharing: x.allowSharing !== false, paper: !!x.paper, password: x.password || '', lockAll: !!x.lockAll, lockPdf: x.lockPdf !== false, pdfKey: String(x.pdfKey || ''), galPrice: cleanPrice(x.galPrice), price: cleanPrice(x.price), oldPrice: cleanPrice(x.oldPrice), siteId: x.siteId || '', rel: Array.isArray(x.rel) ? x.rel.slice(0, 2000).map((n) => +n || 0) : [] };
+    icon: ICONS.includes(x.icon) ? x.icon : 'fa-book', allowSharing: x.allowSharing !== false, paper: !!x.paper, password: x.password || '', lockAll: !!x.lockAll, lockPdf: x.lockPdf !== false, pdfKey: String(x.pdfKey || ''), galPrice: cleanPrice(x.galPrice), price: cleanPrice(x.price), oldPrice: cleanPrice(x.oldPrice), bookOpen: x.bookOpen ? 1 : 0, shippingFee: cleanPrice(x.shippingFee), siteId: x.siteId || '', rel: Array.isArray(x.rel) ? x.rel.slice(0, 2000).map((n) => +n || 0) : [] };
 }
+const RESV_ST = ['new', 'confirmed', 'shipped', 'cancelled'];
+const resvOut = (r) => ({ id: r.id, novelId: r.novel_id, siteId: r.site_id, title: r.ntitle, name: r.name, phone: r.phone, whatsapp: r.whatsapp, address: r.address,
+  price: r.price, shipping: r.shipping, total: r.total, status: r.status, seen: !!r.seen, createdAt: r.created_at, updatedAt: r.updated_at });
 function myNovelRow(r) {
   return { id: r.id, status: r.status, isLive: !!r.is_live, hidden: !!r.hidden, rejectReason: r.reject_reason, updatedAt: r.updated_at, publishedAt: r.published_at,
     title: r.d_title, author: r.d_author, genre: r.d_genre, tags: parseTags(r.d_tags), synopsis: r.d_synopsis, cover: r.d_cover, ...extraOf(r.d_extra) };
@@ -3504,7 +3511,7 @@ async function route(request, env) {
       if (want.size && !want.has(sid)) continue;
       const cv = r.d_cover || r.l_cover;
       if (cv && /^https:\/\//i.test(cv)) covers[sid] = cv;
-      if (want.size && r.l_title) meta[sid] = { t: r.l_title, s: x.subtitle || '', gp: +x.galPrice || 0 };
+      if (want.size && r.l_title) meta[sid] = { t: r.l_title, s: x.subtitle || '', gp: +x.galPrice || 0, bo: x.bookOpen ? 1 : 0, sf: +x.shippingFee || 0 };
     }
     return json({ covers, meta }, 200, { 'Cache-Control': 'public, max-age=30' });
   }
@@ -3560,9 +3567,42 @@ async function route(request, env) {
     return json({ novels: results.map((r) => {
       const x = extraOf(r.l_extra);
       return { id: r.id, siteId: x.siteId || '', title: r.l_title, subtitle: x.subtitle, author: r.l_author || r.owner, genre: r.l_genre, tags: parseTags(r.l_tags),
-        synopsis: r.l_synopsis, cover: r.l_cover, novelStatus: x.novelStatus, promoUrl: x.promoUrl, pdfUrl: (x.pdfUrl && !(x.lockPdf !== false && (x.lockAll || chapLocked[r.id]))) ? x.pdfUrl : '', grad: x.grad, icon: x.icon, allowSharing: x.allowSharing, paper: !!x.paper, galPrice: x.galPrice || 0, price: x.price, oldPrice: x.oldPrice, locked: !!x.lockAll, pdfLocked: !!(x.pdfUrl && x.lockPdf !== false && (x.lockAll || chapLocked[r.id])),
+        synopsis: r.l_synopsis, cover: r.l_cover, novelStatus: x.novelStatus, promoUrl: x.promoUrl, pdfUrl: (x.pdfUrl && !(x.lockPdf !== false && (x.lockAll || chapLocked[r.id]))) ? x.pdfUrl : '', grad: x.grad, icon: x.icon, allowSharing: x.allowSharing, paper: !!x.paper, galPrice: x.galPrice || 0, bookOpen: x.bookOpen ? 1 : 0, shippingFee: x.shippingFee || 0, price: x.price, oldPrice: x.oldPrice, locked: !!x.lockAll, pdfLocked: !!(x.pdfUrl && x.lockPdf !== false && (x.lockAll || chapLocked[r.id])),
         publishedAt: r.published_at, owner: r.owner, uid: r.user_id, wheel: _wid && r.id === _wid ? 1 : 0, chapters: (byNovel[r.id] || []).map((c, i) => (x.rel[i] ? { ...c, release: x.rel[i] } : c)) };
     }) }, 200, { 'Cache-Control': 'public, max-age=60' });
+  }
+  /* ---------- حجز معرض الكتاب (عام): السعر ومصاريف الشحن بيتاخدوا من الرواية نفسها ---------- */
+  if (path === '/api/reservations' && m === 'POST') {
+    const key = 'resv:' + ip;
+    if (await tooMany(env, key, 5, 3600000)) return fail('محاولات حجز كتير، جرّب تاني بعد شوية', 429);
+    const b = await body(request, 4000);
+    const raw = str(b.novelId || b.siteId || '', 80).trim();
+    if (!raw) return fail('الرواية غير موجودة', 404);
+    let row = null;
+    if (/^u\d+$/.test(raw)) raw = raw.slice(1);
+    if (/^\d+$/.test(raw)) row = await env.DB.prepare('SELECT id,user_id,l_title,l_extra FROM novels WHERE id=? AND is_live=1 AND hidden=0').bind(+raw).first();
+    if (!row) {
+      const like = '%"siteId":"' + raw.replace(/["%_\\]/g, '') + '"%';
+      const { results } = await env.DB.prepare('SELECT id,user_id,l_title,l_extra FROM novels WHERE is_live=1 AND hidden=0 AND (l_extra LIKE ? OR d_extra LIKE ?) LIMIT 2').bind(like, like).all();
+      row = (results && results[0]) || null;
+    }
+    if (!row) return fail('الرواية غير موجودة', 404);
+    const x = extraOf(row.l_extra);
+    if (!x.bookOpen) return fail('الحجز مقفول على الرواية دي', 400);
+    const name = str(b.name, 60).trim(), phone = str(b.phone, 20).replace(/[^0-9]/g, ''), wa = str(b.whatsapp, 20).replace(/[^0-9]/g, ''), addr = str(b.address, 300).trim();
+    if (name.length < 3) return fail('اكتب الاسم بالكامل');
+    if (!/^01[0125]\d{8}$/.test(phone)) return fail('رقم التليفون مش صحيح');
+    if (!/^01[0125]\d{8}$/.test(wa)) return fail('رقم الواتساب مش صحيح');
+    if (addr.length < 15) return fail('اكتب العنوان بالكامل');
+    if (!b.agree) return fail('لازم توافق على السعر ومصاريف الشحن');
+    const price = cleanPrice(x.galPrice), ship = cleanPrice(x.shippingFee), total = Math.round((price + ship) * 100) / 100, now = Date.now();
+    let uidR = 0;
+    try { if (request.headers.get('Authorization')) { const uu = await authUser(env, request); if (uu) uidR = uu.id; } } catch (e) {}
+    const ins = await env.DB.prepare('INSERT INTO reservations (novel_id,site_id,user_id,author_id,ntitle,name,phone,whatsapp,address,price,shipping,total,status,seen,ip,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .bind(row.id, x.siteId || '', uidR, row.user_id, row.l_title || '', name, phone, wa, addr, price, ship, total, 'new', 0, String(ip).slice(0, 60), now, now).run();
+    await noteAttempt(env, key);
+    try { await notifyUser(env, row.user_id, '📚 حجز جديد على «' + (row.l_title || 'روايتك') + '»', name + ' حجز الرواية — ' + phone + (total ? ' — الإجمالي ' + total + ' ج.م' : ''), 'resv'); } catch (e) {}
+    return json({ ok: true, id: ins.meta && ins.meta.last_row_id, price, shipping: ship, total });
   }
   if ((g = /^\/api\/novels\/(\d+)\/unlock$/.exec(path)) && m === 'POST') {
     const id = +g[1], key = 'unl:' + ip + ':' + id;
@@ -4547,6 +4587,32 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       await bumpNvVer(env);
       return json({ ok: true });
     }
+  }
+  /* ----- حجوزات معرض الكتاب (للكاتب) ----- */
+  if (path === '/api/my/reservations' && m === 'GET') {
+    const { results } = await env.DB.prepare('SELECT * FROM reservations WHERE author_id=? ORDER BY created_at DESC LIMIT 300').bind(user.id).all();
+    const c = await env.DB.prepare('SELECT COUNT(*) AS n FROM reservations WHERE author_id=? AND seen=0').bind(user.id).first();
+    return json({ reservations: results.map(resvOut), newCount: (c && c.n) || 0 }, 200, { 'Cache-Control': 'private, no-store' });
+  }
+  if (path === '/api/my/reservations/count' && m === 'GET') {
+    const c = await env.DB.prepare('SELECT COUNT(*) AS n FROM reservations WHERE author_id=? AND seen=0').bind(user.id).first();
+    return json({ n: (c && c.n) || 0 }, 200, { 'Cache-Control': 'private, no-store' });
+  }
+  if (path === '/api/my/reservations/seen' && m === 'POST') {
+    await env.DB.prepare('UPDATE reservations SET seen=1 WHERE author_id=? AND seen=0').bind(user.id).run();
+    return json({ ok: true });
+  }
+  if ((g = /^\/api\/my\/reservations\/(\d+)\/status$/.exec(path)) && m === 'POST') {
+    const b = await body(request, 500), st = RESV_ST.includes(b.status) ? b.status : '';
+    if (!st) return fail('حالة غير معروفة');
+    const up = await env.DB.prepare('UPDATE reservations SET status=?,updated_at=? WHERE id=? AND author_id=?').bind(st, Date.now(), +g[1], user.id).run();
+    if (!up.meta || !up.meta.changes) return fail('الحجز غير موجود', 404);
+    return json({ ok: true, status: st });
+  }
+  if (path === '/api/admin/reservations' && m === 'GET') {
+    if (user.role !== 'admin') return fail('ممنوع', 403);
+    const { results } = await env.DB.prepare('SELECT * FROM reservations ORDER BY created_at DESC LIMIT 500').all();
+    return json({ reservations: results.map(resvOut) }, 200, { 'Cache-Control': 'private, no-store' });
   }
   if ((g = /^\/api\/my\/novels\/(\d+)\/submit$/.exec(path)) && m === 'POST') {
     const id = +g[1];
