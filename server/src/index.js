@@ -4577,9 +4577,20 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     if (m === 'PUT') {
       const n = cleanNovel(await body(request));
       { const sid = parseJson(row.d_extra).siteId; if (sid) { const ex1 = JSON.parse(n.extra); ex1.siteId = sid; n.extra = JSON.stringify(ex1); } }
+      /* حقول العرض (سعر المعرض / فتح الحجز / مصاريف الشحن) بتظهر على الموقع فورًا حتى لو الرواية منشورة، من غير ما نلمس نص أو فصول */
+      let lExtraUpd = null;
+      if (row.is_live) {
+        try {
+          const de = JSON.parse(n.extra), le = parseJson(row.l_extra);
+          le.galPrice = de.galPrice || 0; le.bookOpen = de.bookOpen ? 1 : 0; le.shippingFee = de.shippingFee || 0;
+          if (parseJson(row.d_extra).siteId) le.siteId = parseJson(row.d_extra).siteId;
+          lExtraUpd = JSON.stringify(le);
+        } catch (e) { lExtraUpd = null; }
+      }
       await env.DB.batch([
         env.DB.prepare("UPDATE novels SET d_title=?,d_author=?,d_genre=?,d_tags=?,d_synopsis=?,d_cover=?,d_extra=?,updated_at=?,status=CASE WHEN status='pending' THEN 'pending' ELSE 'draft' END WHERE id=?")
           .bind(n.title, n.author || user.name, n.genre, JSON.stringify(n.tags), n.synopsis, n.cover, n.extra, Date.now(), id),
+        ...(lExtraUpd ? [env.DB.prepare('UPDATE novels SET l_extra=? WHERE id=?').bind(lExtraUpd, id)] : []),
         ...chapterStmts(env, id, 'd', n.chapters)]);
       await bumpNvVer(env);
       return json({ ok: true });
@@ -4615,6 +4626,11 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     if (user.role !== 'admin') return fail('ممنوع', 403);
     const { results } = await env.DB.prepare('SELECT * FROM reservations ORDER BY created_at DESC LIMIT 500').all();
     return json({ reservations: results.map(resvOut) }, 200, { 'Cache-Control': 'private, no-store' });
+  }
+  if ((g = /^\/api\/admin\/reservations\/(\d+)\/delete$/.exec(path)) && m === 'POST') {
+    if (user.role !== 'admin') return fail('ممنوع', 403);
+    const r = await env.DB.prepare('DELETE FROM reservations WHERE id=?').bind(+g[1]).run();
+    return json({ ok: true, removed: (r.meta && r.meta.changes) || 0 });
   }
   if ((g = /^\/api\/my\/novels\/(\d+)\/submit$/.exec(path)) && m === 'POST') {
     const id = +g[1];
