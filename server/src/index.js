@@ -3576,7 +3576,7 @@ async function route(request, env) {
     const key = 'resv:' + ip;
     if (await tooMany(env, key, 5, 3600000)) return fail('محاولات حجز كتير، جرّب تاني بعد شوية', 429);
     const b = await body(request, 4000);
-    const raw = str(b.novelId || b.siteId || '', 80).trim();
+    let raw = str(b.novelId || b.siteId || '', 80).trim();
     if (!raw) return fail('الرواية غير موجودة', 404);
     let row = null;
     if (/^u\d+$/.test(raw)) raw = raw.slice(1);
@@ -3596,8 +3596,10 @@ async function route(request, env) {
     if (addr.length < 15) return fail('اكتب العنوان بالكامل');
     if (!b.agree) return fail('لازم توافق على السعر ومصاريف الشحن');
     const price = cleanPrice(x.galPrice), ship = cleanPrice(x.shippingFee), total = Math.round((price + ship) * 100) / 100, now = Date.now();
-    let uidR = 0;
-    try { if (request.headers.get('Authorization')) { const uu = await authUser(env, request); if (uu) uidR = uu.id; } } catch (e) {}
+    let uu = null;
+    try { uu = await authUser(env, request); } catch (e) { uu = null; }
+    if (!uu) return fail('سجّل دخول الأول علشان تقدر تحجز الرواية', 401);
+    const uidR = uu.id;
     const ins = await env.DB.prepare('INSERT INTO reservations (novel_id,site_id,user_id,author_id,ntitle,name,phone,whatsapp,address,price,shipping,total,status,seen,ip,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .bind(row.id, x.siteId || '', uidR, row.user_id, row.l_title || '', name, phone, wa, addr, price, ship, total, 'new', 0, String(ip).slice(0, 60), now, now).run();
     await noteAttempt(env, key);
