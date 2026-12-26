@@ -135,7 +135,7 @@ async function trendCmtDel(env, row) {
 
 /* ---------- ترقية القاعدة تلقائيًا (للقواعد القديمة) ---------- */
 let migrated = false;
-const SCHEMA_V = 10;
+const SCHEMA_V = 11;
 async function ensureSchema(env) {
   if (migrated) return;
   try { const r = await env.DB.prepare("SELECT v FROM settings WHERE k='schema_v'").first(); if (r && r.v && JSON.parse(r.v).v === SCHEMA_V) { migrated = true; return; } } catch (e) {}
@@ -258,6 +258,17 @@ async function ensureSchema(env) {
       }
       await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('trend_seed',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(JSON.stringify({ v: Date.now() })).run();
     }
+  } catch (e) {}
+  try {
+    await env.DB.batch([
+      env.DB.prepare('CREATE TABLE IF NOT EXISTS novel_wheel_boxes (nid TEXT NOT NULL, uid INTEGER NOT NULL, idx INTEGER NOT NULL, letter TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (nid, uid, idx))'),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_nwheel_boxes_uid ON novel_wheel_boxes(uid, nid)'),
+      env.DB.prepare('CREATE TABLE IF NOT EXISTS novel_wheel_spins (id INTEGER PRIMARY KEY AUTOINCREMENT, nid TEXT NOT NULL, uid INTEGER NOT NULL, ip TEXT NOT NULL DEFAULT \'\', dev TEXT NOT NULL DEFAULT \'\', result TEXT NOT NULL DEFAULT \'none\', letter TEXT NOT NULL DEFAULT \'\', ts INTEGER NOT NULL)'),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_nwheel_spins ON novel_wheel_spins(nid, uid, ts)'),
+      env.DB.prepare('CREATE TABLE IF NOT EXISTS novel_wheel_tickets (t TEXT PRIMARY KEY, nid TEXT NOT NULL, uid INTEGER NOT NULL, exp INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)'),
+      env.DB.prepare('CREATE TABLE IF NOT EXISTS novel_wheel_winners (nid TEXT NOT NULL, uid INTEGER NOT NULL, rank INTEGER NOT NULL, name TEXT NOT NULL, avatar TEXT NOT NULL DEFAULT \'\', ts INTEGER NOT NULL, PRIMARY KEY (nid, uid))'),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_nwheel_winners ON novel_wheel_winners(nid, rank)')
+    ]);
   } catch (e) {}
   try { await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('schema_v',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(JSON.stringify({ v: SCHEMA_V })).run(); } catch (e) {}
   /* بذرة عدّاد «من البداية»: بنسجّل معرّفات الأجهزة اللي في visits مرة واحدة (للتكرار بس، من غير أي بيانات حساب)
@@ -437,6 +448,10 @@ function cleanNovel(b) {
   if (b.siteId) extra.siteId = str(b.siteId, 80);
   extra.galPrice = (b.galPrice === false || b.galPrice == null || b.galPrice === '') ? 0 : cleanPrice(b.galPrice); extra.price = (lockAll || anyLocked || extra.pdfUrl) ? cleanPrice(b.price) : 0; extra.oldPrice = extra.price && cleanPrice(b.oldPrice) > extra.price ? cleanPrice(b.oldPrice) : 0;
   extra.bookOpen = b.bookOpen ? 1 : 0; extra.shippingFee = cleanPrice(b.shippingFee);
+  extra.contestOn = b.contestOn ? 1 : 0;
+  extra.contestMax = Math.min(10, Math.max(1, Math.floor(+b.contestMax || 2)));
+  extra.contestChance = Math.min(100, Math.max(1, Math.floor(+b.contestChance || 25)));
+  extra.contestHours = Math.min(168, Math.max(1, Math.floor(+b.contestHours || 12)));
   return { title, author: str(b.author, LIM.author).trim(), genre: str(b.genre, LIM.genre).trim() || 'عام',
     tags, synopsis: str(b.synopsis, LIM.synopsis), cover: cleanUrl(b.cover), extra: JSON.stringify(extra), chapters: chs };
 }
@@ -488,7 +503,7 @@ const cleanPrice = (v) => { const n = parseFloat(String(v == null ? '' : v).repl
 function extraOf(raw) {
   const x = parseJson(raw);
   return { subtitle: x.subtitle || '', novelStatus: x.novelStatus || 'مستمرة', promoUrl: x.promoUrl || '', pdfUrl: x.pdfUrl || '', grad: GRADS.includes(x.grad) ? x.grad : GRADS[0],
-    icon: ICONS.includes(x.icon) ? x.icon : 'fa-book', allowSharing: x.allowSharing !== false, paper: !!x.paper, password: x.password || '', lockAll: !!x.lockAll, lockPdf: x.lockPdf !== false, pdfKey: String(x.pdfKey || ''), galPrice: cleanPrice(x.galPrice), price: cleanPrice(x.price), oldPrice: cleanPrice(x.oldPrice), bookOpen: x.bookOpen ? 1 : 0, shippingFee: cleanPrice(x.shippingFee), siteId: x.siteId || '', rel: Array.isArray(x.rel) ? x.rel.slice(0, 2000).map((n) => +n || 0) : [] };
+    icon: ICONS.includes(x.icon) ? x.icon : 'fa-book', allowSharing: x.allowSharing !== false, paper: !!x.paper, password: x.password || '', lockAll: !!x.lockAll, lockPdf: x.lockPdf !== false, pdfKey: String(x.pdfKey || ''), galPrice: cleanPrice(x.galPrice), price: cleanPrice(x.price), oldPrice: cleanPrice(x.oldPrice), bookOpen: x.bookOpen ? 1 : 0, shippingFee: cleanPrice(x.shippingFee), contestOn: x.contestOn ? 1 : 0, contestMax: Math.min(10, Math.max(1, Math.floor(+x.contestMax || 2))), contestChance: Math.min(100, Math.max(1, Math.floor(+x.contestChance || 25))), contestHours: Math.min(168, Math.max(1, Math.floor(+x.contestHours || 12))), siteId: x.siteId || '', rel: Array.isArray(x.rel) ? x.rel.slice(0, 2000).map((n) => +n || 0) : [] };
 }
 const RESV_ST = ['new', 'confirmed', 'shipped', 'cancelled'];
 const resvOut = (r) => ({ id: r.id, novelId: r.novel_id, siteId: r.site_id, title: r.ntitle, name: r.name, phone: r.phone, whatsapp: r.whatsapp, address: r.address,
@@ -3386,6 +3401,63 @@ async function wheelState(env, me, ip, dev) {
   return out;
 }
 
+/* ===== مسابقة الحروف لكل رواية (بيتحكم فيها صاحب الرواية) ===== */
+async function novelWheelConf(env, nid) {
+  const m = /^u(\d+)$/.exec(String(nid || ''));
+  if (!m) return null;
+  const row = await env.DB.prepare('SELECT id,d_title,l_title,is_live,d_extra,l_extra FROM novels WHERE id=?').bind(+m[1]).first();
+  if (!row) return null;
+  const x = extraOf(row.is_live ? row.l_extra : row.d_extra);
+  const title = String((row.is_live ? row.l_title : row.d_title) || row.l_title || row.d_title || '');
+  return { nid: 'u' + row.id, on: !!x.contestOn, title,
+    maxWinners: Math.min(10, Math.max(1, Math.floor(+x.contestMax || 2))),
+    chance: Math.min(100, Math.max(1, Math.floor(+x.contestChance || 25))),
+    hours: Math.min(168, Math.max(1, Math.floor(+x.contestHours || 12))),
+    boxes: wheelBoxesOf(title), letters: wheelLettersOf(title) };
+}
+async function novelWheelWinners(env, nid) {
+  const { results } = await env.DB.prepare('SELECT rank,uid,name,avatar,ts FROM novel_wheel_winners WHERE nid=? ORDER BY rank ASC LIMIT 10').bind(nid).all();
+  return results.map((r) => ({ rank: r.rank, uid: r.uid, name: r.name, avatar: r.avatar || '', ts: r.ts }));
+}
+async function novelWheelState(env, c, me, ip, dev) {
+  const now = Date.now(), wins = await novelWheelWinners(env, c.nid);
+  const out = { on: !!c.on, nid: c.nid, title: c.title, letters: c.boxes.map((ch, i) => ({ i, ch, got: false })), wheel: c.boxes,
+    winners: wins.map((w) => ({ rank: w.rank, name: w.name, avatar: w.avatar, ts: w.ts })), maxWinners: c.maxWinners,
+    stopped: wins.length >= c.maxWinners, chance: c.chance, hours: c.hours, need: c.boxes.length, me: null };
+  if (!me) return out;
+  const { results: mine } = await env.DB.prepare('SELECT idx FROM novel_wheel_boxes WHERE nid=? AND uid=?').bind(c.nid, me.id).all();
+  const filled = new Set(mine.map((r) => r.idx));
+  out.letters.forEach((x) => { x.got = filled.has(x.i); });
+  const winMs = c.hours * 3600000;
+  const last = await env.DB.prepare('SELECT ts FROM novel_wheel_spins WHERE nid=? AND uid=? ORDER BY ts DESC LIMIT 1').bind(c.nid, me.id).first();
+  let nextAt = last ? last.ts + winMs : 0, blocked = '';
+  if (!c.on) blocked = 'off';
+  else if (out.stopped) blocked = 'done';
+  else if (nextAt > now) blocked = 'wait';
+  let ticket = '';
+  if (!blocked) {
+    const rnd = crypto.getRandomValues(new Uint8Array(18));
+    ticket = b64u(rnd);
+    await env.DB.prepare('INSERT INTO novel_wheel_tickets (t,nid,uid,exp,used) VALUES (?,?,?,?,0)').bind(ticket, c.nid, me.id, now + 180000).run();
+    await env.DB.prepare('DELETE FROM novel_wheel_tickets WHERE uid=? AND exp<?').bind(me.id, now - 60000).run();
+  }
+  out.me = { id: me.id, name: me.name, have: filled.size, need: c.boxes.length, blocked, nextAt, left: Math.max(0, nextAt - now), ticket, full: filled.size >= c.boxes.length };
+  return out;
+}
+async function novelWheelTryWin(env, c, uid, name, avatar) {
+  try {
+    const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM novel_wheel_boxes WHERE nid=? AND uid=?').bind(c.nid, uid).first();
+    if ((cnt ? cnt.n : 0) < c.boxes.length) return 0;
+    const ins = await env.DB.prepare('INSERT INTO novel_wheel_winners (nid,uid,rank,name,avatar,ts) SELECT ?,?,COALESCE(MAX(rank),0)+1,?,?,? FROM novel_wheel_winners WHERE nid=? AND (SELECT COUNT(*) FROM novel_wheel_winners WHERE nid=?) < ? AND NOT EXISTS (SELECT 1 FROM novel_wheel_winners WHERE nid=? AND uid=?)')
+      .bind(c.nid, uid, name, avatar || '', Date.now(), c.nid, c.nid, c.maxWinners, c.nid, uid).run();
+    if (!(ins && ins.meta && ins.meta.changes)) return 0;
+    const rr = await env.DB.prepare('SELECT rank FROM novel_wheel_winners WHERE nid=? AND uid=?').bind(c.nid, uid).first();
+    const won = (rr && rr.rank) || 0;
+    try { await notifyUser(env, uid, '🎉 مبروك! كسبت في مسابقة «' + c.title + '»', 'جمعت كل حروف عنوان الرواية، وكنت رقم ' + won + ' في الفايزين. صاحب الرواية هيتواصل معاك لتسليم الجايزة.', 'wheel'); } catch (e) {}
+    return won;
+  } catch (e) { return 0; }
+}
+
 async function route(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
@@ -3567,7 +3639,7 @@ async function route(request, env) {
     return json({ novels: results.map((r) => {
       const x = extraOf(r.l_extra);
       return { id: r.id, siteId: x.siteId || '', title: r.l_title, subtitle: x.subtitle, author: r.l_author || r.owner, genre: r.l_genre, tags: parseTags(r.l_tags),
-        synopsis: r.l_synopsis, cover: r.l_cover, novelStatus: x.novelStatus, promoUrl: x.promoUrl, pdfUrl: (x.pdfUrl && !(x.lockPdf !== false && (x.lockAll || chapLocked[r.id]))) ? x.pdfUrl : '', grad: x.grad, icon: x.icon, allowSharing: x.allowSharing, paper: !!x.paper, galPrice: x.galPrice || 0, bookOpen: x.bookOpen ? 1 : 0, shippingFee: x.shippingFee || 0, price: x.price, oldPrice: x.oldPrice, locked: !!x.lockAll, pdfLocked: !!(x.pdfUrl && x.lockPdf !== false && (x.lockAll || chapLocked[r.id])),
+        synopsis: r.l_synopsis, cover: r.l_cover, novelStatus: x.novelStatus, promoUrl: x.promoUrl, pdfUrl: (x.pdfUrl && !(x.lockPdf !== false && (x.lockAll || chapLocked[r.id]))) ? x.pdfUrl : '', grad: x.grad, icon: x.icon, allowSharing: x.allowSharing, paper: !!x.paper, galPrice: x.galPrice || 0, bookOpen: x.bookOpen ? 1 : 0, shippingFee: x.shippingFee || 0, contestOn: x.contestOn ? 1 : 0, contestMax: x.contestMax || 2, contestChance: x.contestChance || 25, contestHours: x.contestHours || 12, price: x.price, oldPrice: x.oldPrice, locked: !!x.lockAll, pdfLocked: !!(x.pdfUrl && x.lockPdf !== false && (x.lockAll || chapLocked[r.id])),
         publishedAt: r.published_at, owner: r.owner, uid: r.user_id, wheel: _wid && r.id === _wid ? 1 : 0, chapters: (byNovel[r.id] || []).map((c, i) => (x.rel[i] ? { ...c, release: x.rel[i] } : c)) };
     }) }, 200, { 'Cache-Control': 'public, max-age=60' });
   }
@@ -4032,6 +4104,12 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     return json({ items: results.map((r) => ({ id: r.id, para: r.para, uid: r.uid, name: r.name, avatar: r.avatar, kind: r.kind, text: r.text, emoji: r.emoji, replyTo: r.reply_to, ts: r.ts, likes: lk[r.id] || 0, liked: !!my[r.id], canDel: !!canDel[r.id] })) }, 200, { 'Cache-Control': 'no-store' });
   }
 
+  if ((g = /^\/api\/nwheel\/([A-Za-z0-9_-]{1,64})\/state$/.exec(path)) && m === 'GET') {
+    const c = await novelWheelConf(env, g[1]);
+    if (!c) return fail('الرواية غير موجودة', 404);
+    const me = request.headers.get('Authorization') ? await authUser(env, request) : null;
+    return json(await novelWheelState(env, c, me, ip, devOf(request)), 200, { 'Cache-Control': 'no-store' });
+  }
   /* ----- كل ما بعد كده يحتاج تسجيل دخول ----- */
   const user = await authUser(env, request);
   if (!user) return fail(devMsgs.get(request) || 'سجّل الدخول الأول', 401);
@@ -4092,6 +4170,76 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       }
     }
     return json({ ok: true, result, letter, won, pendingWin, ...(await wheelState(env, user, ip, dev)) }, 200, { 'Cache-Control': 'no-store' });
+  }
+  /* ----- إعدادات مسابقة الحروف لصاحب الروايات (التاب بيظهر بس لو عنده رواية مسابقتها مفتوحة) ----- */
+  if (path === '/api/nwheel/mine' && m === 'GET') {
+    const { results: rows } = await env.DB.prepare('SELECT id,d_title,l_title,is_live,d_extra,l_extra FROM novels WHERE user_id=? ORDER BY id DESC LIMIT 200').bind(user.id).all();
+    const out = [];
+    for (const row of rows) {
+      const x = extraOf(row.is_live ? row.l_extra : row.d_extra);
+      if (!x.contestOn) continue;
+      const nid = 'u' + row.id, title = String((row.is_live ? row.l_title : row.d_title) || row.l_title || row.d_title || '');
+      const w = await env.DB.prepare('SELECT COUNT(*) AS n FROM novel_wheel_winners WHERE nid=?').bind(nid).first();
+      out.push({ nid, id: row.id, title, live: row.is_live ? 1 : 0, max: Math.min(10, Math.max(1, Math.floor(+x.contestMax || 2))), chance: Math.min(100, Math.max(1, Math.floor(+x.contestChance || 25))), hours: Math.min(168, Math.max(1, Math.floor(+x.contestHours || 12))), winners: (w && w.n) || 0, boxes: wheelBoxesOf(title).length });
+    }
+    return json({ any: out.length > 0, novels: out }, 200, { 'Cache-Control': 'no-store' });
+  }
+  /* ----- مسابقة الحروف لكل رواية ----- */
+  if (path === '/api/nwheel/mine/save' && m === 'POST') {
+    const b = await body(request, 400), id = Math.floor(+b.id || 0);
+    if (!id) return fail('الرواية غير موجودة', 400);
+    const row = await env.DB.prepare('SELECT id,user_id,is_live,d_extra,l_extra FROM novels WHERE id=? AND user_id=?').bind(id, user.id).first();
+    if (!row) return fail('الرواية مش بتاعتك', 403);
+    const de = extraOf(row.d_extra);
+    if (!de.contestOn) return fail('مسابقة الحروف مش مفتوحة على الرواية دي', 400);
+    de.contestMax = Math.min(10, Math.max(1, Math.floor(+b.max || de.contestMax || 2)));
+    de.contestChance = Math.min(100, Math.max(1, Math.floor(+b.chance || de.contestChance || 25)));
+    de.contestHours = Math.min(168, Math.max(1, Math.floor(+b.hours || de.contestHours || 12)));
+    await env.DB.prepare('UPDATE novels SET d_extra=? WHERE id=?').bind(JSON.stringify(de), id).run();
+    if (row.is_live) {
+      const le = extraOf(row.l_extra);
+      le.contestMax = de.contestMax; le.contestChance = de.contestChance; le.contestHours = de.contestHours;
+      await env.DB.prepare('UPDATE novels SET l_extra=? WHERE id=?').bind(JSON.stringify(le), id).run();
+    }
+    return json({ ok: true, id, max: de.contestMax, chance: de.contestChance, hours: de.contestHours });
+  }
+  if ((g = /^\/api\/nwheel\/([A-Za-z0-9_-]{1,64})\/spin$/.exec(path)) && m === 'POST') {
+    if (await tooMany(env, 'nws:' + ip, 60, 3600000)) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
+    const c = await novelWheelConf(env, g[1]);
+    if (!c) return fail('الرواية غير موجودة', 404);
+    if (!c.on) return fail('المسابقة مش شغالة على الرواية دي', 403);
+    const b = await body(request, 800), tk = str(b.ticket, 80).trim(), now = Date.now();
+    if (!tk) return fail('اطلب اللفة الأول', 400);
+    const t = await env.DB.prepare('SELECT uid,nid,exp,used FROM novel_wheel_tickets WHERE t=?').bind(tk).first();
+    if (!t || t.uid !== user.id || t.nid !== c.nid) return fail('لفة غير صحيحة — حدّث الصفحة وجرّب تاني', 400);
+    if (t.used) return fail('اللفة دي اتستخدمت خلاص', 409);
+    if (t.exp < now) return fail('انتهت صلاحية اللفة — اضغط «لف البكرة» تاني', 409);
+    const wins0 = await novelWheelWinners(env, c.nid);
+    if (wins0.length >= c.maxWinners) return fail('المسابقة خلصت — كسب ' + c.maxWinners + ' خلاص', 409);
+    const winMs = c.hours * 3600000, dev = devOf(request);
+    const last = await env.DB.prepare('SELECT ts FROM novel_wheel_spins WHERE nid=? AND uid=? ORDER BY ts DESC LIMIT 1').bind(c.nid, user.id).first();
+    if (last && now - last.ts < winMs) return json({ error: 'استنى شوية — فاضل ' + Math.ceil((winMs - (now - last.ts)) / 60000) + ' دقيقة على اللفة الجاية', blocked: 'wait', nextAt: last.ts + winMs, left: winMs - (now - last.ts) }, 429);
+    const used = await env.DB.prepare('UPDATE novel_wheel_tickets SET used=1 WHERE t=? AND used=0 AND exp>?').bind(tk, now).run();
+    if (!(used && used.meta && used.meta.changes)) return fail('اللفة دي اتستخدمت خلاص', 409);
+    const { results: mine } = await env.DB.prepare('SELECT idx FROM novel_wheel_boxes WHERE nid=? AND uid=?').bind(c.nid, user.id).all();
+    const filled = new Set(mine.map((r) => r.idx));
+    const need = {}, got = {};
+    c.boxes.forEach((ch, i) => { need[ch] = (need[ch] || 0) + 1; if (filled.has(i)) got[ch] = (got[ch] || 0) + 1; });
+    let letter = '', boxIdx = -1, result = 'none';
+    if (randInt(100) < c.chance) {
+      const rest = c.letters.filter((ch) => (got[ch] || 0) < need[ch]);
+      if (rest.length) {
+        letter = rest[randInt(rest.length)];
+        for (let i = 0; i < c.boxes.length; i++) { if (c.boxes[i] === letter && !filled.has(i)) { boxIdx = i; break; } }
+        if (boxIdx >= 0) result = 'letter'; else letter = '';
+      }
+    }
+    const ops = [env.DB.prepare('INSERT INTO novel_wheel_spins (nid,uid,ip,dev,result,letter,ts) VALUES (?,?,?,?,?,?,?)').bind(c.nid, user.id, ip, dev, result, letter, now)];
+    if (result === 'letter') ops.push(env.DB.prepare('INSERT OR IGNORE INTO novel_wheel_boxes (nid,uid,idx,letter,ts) VALUES (?,?,?,?,?)').bind(c.nid, user.id, boxIdx, letter, now));
+    await env.DB.batch(ops);
+    let won = 0;
+    if (result === 'letter') won = await novelWheelTryWin(env, c, user.id, user.name, user.avatar || '');
+    return json({ ok: true, result, letter, won, ...(await novelWheelState(env, c, user, ip, dev)) }, 200, { 'Cache-Control': 'no-store' });
   }
   /* ----- رفع صورة (غلاف/بروفايل/إثبات تحويل/خبر) على R2: بيرجّع رابط بيفتح الصورة مباشرة ----- */
   if (path === '/api/img' && m === 'POST') {
@@ -4583,6 +4731,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
         try {
           const de = JSON.parse(n.extra), le = parseJson(row.l_extra);
           le.galPrice = de.galPrice || 0; le.bookOpen = de.bookOpen ? 1 : 0; le.shippingFee = de.shippingFee || 0;
+          le.contestOn = de.contestOn ? 1 : 0; le.contestMax = de.contestMax || 2; le.contestChance = de.contestChance || 25; le.contestHours = de.contestHours || 12;
           if (parseJson(row.d_extra).siteId) le.siteId = parseJson(row.d_extra).siteId;
           lExtraUpd = JSON.stringify(le);
         } catch (e) { lExtraUpd = null; }
