@@ -3412,6 +3412,7 @@ async function novelWheelConf(env, nid) {
   const fullTitle = String((row.is_live ? row.l_title : row.d_title) || row.l_title || row.d_title || '');
   const title = String(x.contestName || '').trim() || fullTitle.split(':')[0].trim();
   return { nid: 'u' + row.id, on: !!x.contestOn, title,
+    links: { profile: String(x.contestProfile || ''), post: String(x.contestPost || ''), page: String(x.contestPage || '') },
     maxWinners: Math.min(10, Math.max(1, Math.floor(+x.contestMax || 2))),
     chance: Math.min(100, Math.max(1, Math.floor(+x.contestChance || 25))),
     hours: Math.min(168, Math.max(1, Math.floor(+x.contestHours || 12))),
@@ -3425,7 +3426,8 @@ async function novelWheelState(env, c, me, ip, dev) {
   const now = Date.now(), wins = await novelWheelWinners(env, c.nid);
   const out = { on: !!c.on, nid: c.nid, title: c.title, letters: c.boxes.map((ch, i) => ({ i, ch, got: false })), wheel: c.boxes,
     winners: wins.map((w) => ({ rank: w.rank, name: w.name, avatar: w.avatar, ts: w.ts })), maxWinners: c.maxWinners,
-    stopped: wins.length >= c.maxWinners, chance: c.chance, hours: c.hours, need: c.boxes.length, me: null };
+    stopped: wins.length >= c.maxWinners, chance: c.chance, hours: c.hours, need: c.boxes.length,
+    links: c.links || { profile: '', post: '', page: '' }, me: null };
   /* ترتيب المشاركين: الفايزين الأول، وبعدهم الأكثر حروفًا، وأقدمهم عند التساوي — نفس ترتيب المسابقة اللايف */
   const PW_LIMIT = 50;
   out.players = []; out.playersTotal = 0; out.playersLimit = PW_LIMIT; out.spinsUsers = 0; out.spinsAll = 0;
@@ -4138,7 +4140,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     const c = await novelWheelConf(env, g[1]);
     if (!c) return fail('الرواية غير موجودة', 404);
     const me = request.headers.get('Authorization') ? await authUser(env, request) : null;
-    return json(await novelWheelState(env, c, me, ip, devOf(request)), 200, { 'Cache-Control': 'no-store' });
+    return json(await novelWheelState(env, c, me, ip, devOf(request)), 200, { 'Cache-Control': 'no-store, max-age=0', 'Vary': 'Authorization, X-Device' });
   }
   /* ----- كل ما بعد كده يحتاج تسجيل دخول ----- */
   const user = await authUser(env, request);
@@ -4210,7 +4212,8 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       if (!x.contestOn) continue;
       const nid = 'u' + row.id, title = String((row.is_live ? row.l_title : row.d_title) || row.l_title || row.d_title || '');
       const w = await env.DB.prepare('SELECT COUNT(*) AS n FROM novel_wheel_winners WHERE nid=?').bind(nid).first();
-      out.push({ nid, id: row.id, title, live: row.is_live ? 1 : 0, max: Math.min(10, Math.max(1, Math.floor(+x.contestMax || 2))), chance: Math.min(100, Math.max(1, Math.floor(+x.contestChance || 25))), hours: Math.min(168, Math.max(1, Math.floor(+x.contestHours || 12))), winners: (w && w.n) || 0, boxes: wheelBoxesOf(title).length });
+      out.push({ nid, id: row.id, title, live: row.is_live ? 1 : 0,
+        profile: String(x.contestProfile || ''), post: String(x.contestPost || ''), page: String(x.contestPage || ''), max: Math.min(10, Math.max(1, Math.floor(+x.contestMax || 2))), chance: Math.min(100, Math.max(1, Math.floor(+x.contestChance || 25))), hours: Math.min(168, Math.max(1, Math.floor(+x.contestHours || 12))), winners: (w && w.n) || 0, boxes: wheelBoxesOf(title).length });
     }
     return json({ any: out.length > 0, novels: out }, 200, { 'Cache-Control': 'no-store' });
   }
@@ -4225,13 +4228,20 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     de.contestMax = Math.min(10, Math.max(1, Math.floor(+b.max || de.contestMax || 2)));
     de.contestChance = Math.min(100, Math.max(1, Math.floor(+b.chance || de.contestChance || 25)));
     de.contestHours = Math.min(168, Math.max(1, Math.floor(+b.hours || de.contestHours || 12)));
+    const urlOf = (v, cur) => { const s = String(v == null ? cur : v).trim().slice(0, 400); return s ? cleanUrl(s) : ''; };
+    if (b.profile !== undefined) de.contestProfile = urlOf(b.profile, de.contestProfile);
+    if (b.post !== undefined) de.contestPost = urlOf(b.post, de.contestPost);
+    if (b.page !== undefined) de.contestPage = urlOf(b.page, de.contestPage);
     await env.DB.prepare('UPDATE novels SET d_extra=? WHERE id=?').bind(JSON.stringify(de), id).run();
     if (row.is_live) {
       const le = extraOf(row.l_extra);
       le.contestMax = de.contestMax; le.contestChance = de.contestChance; le.contestHours = de.contestHours;
+      le.contestName = de.contestName || '';
+      le.contestProfile = de.contestProfile || ''; le.contestPost = de.contestPost || ''; le.contestPage = de.contestPage || '';
       await env.DB.prepare('UPDATE novels SET l_extra=? WHERE id=?').bind(JSON.stringify(le), id).run();
     }
-    return json({ ok: true, id, max: de.contestMax, chance: de.contestChance, hours: de.contestHours });
+    return json({ ok: true, id, max: de.contestMax, chance: de.contestChance, hours: de.contestHours,
+      profile: de.contestProfile || '', post: de.contestPost || '', page: de.contestPage || '' });
   }
   if ((g = /^\/api\/nwheel\/([A-Za-z0-9_-]{1,64})\/spin$/.exec(path)) && m === 'POST') {
     if (await tooMany(env, 'nws:' + ip, 60, 3600000)) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
