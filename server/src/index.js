@@ -267,7 +267,8 @@ async function ensureSchema(env) {
       env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_nwheel_spins ON novel_wheel_spins(nid, uid, ts)'),
       env.DB.prepare('CREATE TABLE IF NOT EXISTS novel_wheel_tickets (t TEXT PRIMARY KEY, nid TEXT NOT NULL, uid INTEGER NOT NULL, exp INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)'),
       env.DB.prepare('CREATE TABLE IF NOT EXISTS novel_wheel_winners (nid TEXT NOT NULL, uid INTEGER NOT NULL, rank INTEGER NOT NULL, name TEXT NOT NULL, avatar TEXT NOT NULL DEFAULT \'\', ts INTEGER NOT NULL, PRIMARY KEY (nid, uid))'),
-      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_nwheel_winners ON novel_wheel_winners(nid, rank)')
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_nwheel_winners ON novel_wheel_winners(nid, rank)'),
+      env.DB.prepare('CREATE TABLE IF NOT EXISTS novel_wheel_gate (nid TEXT NOT NULL, uid INTEGER NOT NULL, k TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (nid, uid, k))')
     ]);
   } catch (e) {}
   try { await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('schema_v',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(JSON.stringify({ v: SCHEMA_V })).run(); } catch (e) {}
@@ -3473,13 +3474,30 @@ async function novelWheelState(env, c, me, ip, dev) {
   }
   let mySpins = 0;
   try { const sp = await env.DB.prepare('SELECT COUNT(*) AS n FROM novel_wheel_spins WHERE nid=? AND uid=?').bind(c.nid, me.id).first(); mySpins = (sp && sp.n) || 0; } catch (e) {}
-  out.me = { id: me.id, name: me.name, have: filled.size, need: c.boxes.length, blocked, nextAt, left: Math.max(0, nextAt - now), ticket, spins: mySpins, full: filled.size >= c.boxes.length };
+  /* شروط الفوز: نفس التلاتة بتاعة المسابقة اللايف، وكل واحد بيتحفظ على السيرفر */
+  const gate = { profile: 'none', page: 'none', post: 'none' };
+  try {
+    const { results: gs } = await env.DB.prepare('SELECT k FROM novel_wheel_gate WHERE nid=? AND uid=?').bind(c.nid, me.id).all();
+    const done = new Set(gs.map((r) => r.k));
+    for (const k of ['profile', 'page', 'post']) {
+      const u = String((c.links && c.links[k]) || '');
+      gate[k] = !u ? 'none' : (done.has(k) ? 'ok' : 'todo');
+    }
+  } catch (e) {}
+  const gateOk = gate.profile === 'ok' && gate.page === 'ok' && gate.post === 'ok';
+  out.me = { id: me.id, name: me.name, have: filled.size, need: c.boxes.length, blocked, nextAt, left: Math.max(0, nextAt - now), ticket, spins: mySpins, full: filled.size >= c.boxes.length, gate, gateOk };
   return out;
 }
 async function novelWheelTryWin(env, c, uid, name, avatar) {
   try {
     const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM novel_wheel_boxes WHERE nid=? AND uid=?').bind(c.nid, uid).first();
     if ((cnt ? cnt.n : 0) < c.boxes.length) return 0;
+    try {
+      const { results: gs } = await env.DB.prepare('SELECT k FROM novel_wheel_gate WHERE nid=? AND uid=?').bind(c.nid, uid).all();
+      const done = new Set(gs.map((r) => r.k));
+      const L = c.links || {};
+      for (const k of ['profile', 'page', 'post']) { if (String(L[k] || '') && !done.has(k)) return 0; }
+    } catch (e) {}
     const ins = await env.DB.prepare('INSERT INTO novel_wheel_winners (nid,uid,rank,name,avatar,ts) SELECT ?,?,COALESCE(MAX(rank),0)+1,?,?,? FROM novel_wheel_winners WHERE nid=? AND (SELECT COUNT(*) FROM novel_wheel_winners WHERE nid=?) < ? AND NOT EXISTS (SELECT 1 FROM novel_wheel_winners WHERE nid=? AND uid=?)')
       .bind(c.nid, uid, name, avatar || '', Date.now(), c.nid, c.nid, c.maxWinners, c.nid, uid).run();
     if (!(ins && ins.meta && ins.meta.changes)) return 0;
@@ -4242,6 +4260,16 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     }
     return json({ ok: true, id, max: de.contestMax, chance: de.contestChance, hours: de.contestHours,
       profile: de.contestProfile || '', post: de.contestPost || '', page: de.contestPage || '' });
+  }
+  if ((g = /^\/api\/nwheel\/([A-Za-z0-9_-]{1,64})\/gate$/.exec(path)) && m === 'POST') {
+    const c = await novelWheelConf(env, g[1]);
+    if (!c) return fail('الرواية غير موجودة', 404);
+    const b = await body(request, 400), k = String(b.k || '').trim();
+    if (!['profile', 'page', 'post'].includes(k)) return fail('ده مش من شروط المسابقة', 400);
+    if (!String((c.links || {})[k] || '')) return fail('الكاتب لسه محطش اللينك ده', 400);
+    await env.DB.prepare('INSERT INTO novel_wheel_gate (nid,uid,k,ts) VALUES (?,?,?,?) ON CONFLICT(nid,uid,k) DO UPDATE SET ts=excluded.ts').bind(c.nid, user.id, k, Date.now()).run();
+    const wonNow = await novelWheelTryWin(env, c, user.id, user.name, user.avatar || '');
+    return json({ ok: true, k, won: wonNow, ...(await novelWheelState(env, c, user, ip, devOf(request))) }, 200, { 'Cache-Control': 'no-store' });
   }
   if ((g = /^\/api\/nwheel\/([A-Za-z0-9_-]{1,64})\/spin$/.exec(path)) && m === 'POST') {
     if (await tooMany(env, 'nws:' + ip, 60, 3600000)) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
