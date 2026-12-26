@@ -3424,6 +3424,32 @@ async function novelWheelState(env, c, me, ip, dev) {
   const out = { on: !!c.on, nid: c.nid, title: c.title, letters: c.boxes.map((ch, i) => ({ i, ch, got: false })), wheel: c.boxes,
     winners: wins.map((w) => ({ rank: w.rank, name: w.name, avatar: w.avatar, ts: w.ts })), maxWinners: c.maxWinners,
     stopped: wins.length >= c.maxWinners, chance: c.chance, hours: c.hours, need: c.boxes.length, me: null };
+  /* ترتيب المشاركين: الفايزين الأول، وبعدهم الأكثر حروفًا، وأقدمهم عند التساوي — نفس ترتيب المسابقة اللايف */
+  const PW_LIMIT = 50;
+  out.players = []; out.playersTotal = 0; out.playersLimit = PW_LIMIT; out.spinsUsers = 0; out.spinsAll = 0;
+  try {
+    const { results: top } = await env.DB.prepare('SELECT w.uid,u.name,u.avatar,COUNT(*) AS n,MAX(w.ts) AS last FROM novel_wheel_boxes w JOIN users u ON u.id=w.uid WHERE w.nid=? GROUP BY w.uid ORDER BY n DESC, last ASC LIMIT ?').bind(c.nid, PW_LIMIT).all();
+    const tot = await env.DB.prepare('SELECT COUNT(DISTINCT uid) AS n FROM novel_wheel_boxes WHERE nid=?').bind(c.nid).first();
+    out.playersTotal = tot ? tot.n : 0;
+    const su = await env.DB.prepare('SELECT COUNT(DISTINCT uid) AS n FROM novel_wheel_spins WHERE nid=?').bind(c.nid).first();
+    out.spinsUsers = su ? su.n : 0;
+    const sa = await env.DB.prepare('SELECT COUNT(*) AS n FROM novel_wheel_spins WHERE nid=?').bind(c.nid).first();
+    out.spinsAll = sa ? sa.n : 0;
+    if (top.length) {
+      const ids = top.map((r) => r.uid), ph = ids.map(() => '?').join(',');
+      const { results: rows } = await env.DB.prepare('SELECT uid,idx FROM novel_wheel_boxes WHERE nid=? AND uid IN (' + ph + ')').bind(c.nid, ...ids).all();
+      const map = {};
+      rows.forEach((r) => { (map[r.uid] = map[r.uid] || []).push(r.idx); });
+      const rankOf = {}; wins.forEach((w) => { rankOf[w.uid] = w.rank; });
+      const list = top.map((r) => {
+        const got = new Array(c.boxes.length).fill(0);
+        (map[r.uid] || []).forEach((i) => { if (i >= 0 && i < got.length) got[i] = 1; });
+        return { name: r.name, avatar: r.avatar || '', n: r.n, rank: rankOf[r.uid] || 0, got, last: r.last };
+      });
+      list.sort((a, b) => ((b.rank > 0) - (a.rank > 0)) || (b.n - a.n) || (a.last - b.last));
+      out.players = list.map((x) => ({ name: x.name, avatar: x.avatar, n: x.n, rank: x.rank, got: x.got }));
+    }
+  } catch (e) { out.players = []; }
   if (!me) return out;
   const { results: mine } = await env.DB.prepare('SELECT idx FROM novel_wheel_boxes WHERE nid=? AND uid=?').bind(c.nid, me.id).all();
   const filled = new Set(mine.map((r) => r.idx));
@@ -3441,7 +3467,9 @@ async function novelWheelState(env, c, me, ip, dev) {
     await env.DB.prepare('INSERT INTO novel_wheel_tickets (t,nid,uid,exp,used) VALUES (?,?,?,?,0)').bind(ticket, c.nid, me.id, now + 180000).run();
     await env.DB.prepare('DELETE FROM novel_wheel_tickets WHERE uid=? AND exp<?').bind(me.id, now - 60000).run();
   }
-  out.me = { id: me.id, name: me.name, have: filled.size, need: c.boxes.length, blocked, nextAt, left: Math.max(0, nextAt - now), ticket, full: filled.size >= c.boxes.length };
+  let mySpins = 0;
+  try { const sp = await env.DB.prepare('SELECT COUNT(*) AS n FROM novel_wheel_spins WHERE nid=? AND uid=?').bind(c.nid, me.id).first(); mySpins = (sp && sp.n) || 0; } catch (e) {}
+  out.me = { id: me.id, name: me.name, have: filled.size, need: c.boxes.length, blocked, nextAt, left: Math.max(0, nextAt - now), ticket, spins: mySpins, full: filled.size >= c.boxes.length };
   return out;
 }
 async function novelWheelTryWin(env, c, uid, name, avatar) {
