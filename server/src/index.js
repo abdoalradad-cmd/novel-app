@@ -346,9 +346,9 @@ async function novelByAnyId(env, nidRaw) {
   if (!s0) return null;
   const um = /^u(\d+)$/.exec(s0);
   const s = um ? um[1] : s0; /* 'u26' كانت بتفشل فالبوابة كانت بتقفل الفصل على صاحبه كمان */
-  if (/^\d+$/.test(s)) { const r = await env.DB.prepare('SELECT id,l_extra FROM novels WHERE id=?').bind(+s).first(); if (r) return r; }
+  if (/^\d+$/.test(s)) { const r = await env.DB.prepare('SELECT id,is_live,l_extra,d_extra FROM novels WHERE id=?').bind(+s).first(); if (r) return r; }
   try {
-    const { results } = await env.DB.prepare("SELECT id,l_extra FROM novels WHERE l_extra LIKE ?").bind('%"siteId":"' + s + '"%').all();
+    const { results } = await env.DB.prepare("SELECT id,is_live,l_extra,d_extra FROM novels WHERE l_extra LIKE ?").bind('%"siteId":"' + s + '"%').all();
     if (results && results.length) return results[0];
   } catch (e) {}
   return null;
@@ -357,8 +357,9 @@ async function audioLockedFor(env, request, nidRaw, idx) {
   const i = parseInt(idx, 10); if (!Number.isFinite(i) || i < 0) return true;
   const n = await novelByAnyId(env, nidRaw);
   if (!n) return true;
-  const x = extraOf(n.l_extra);
-  const c = await env.DB.prepare("SELECT locked FROM chapters WHERE novel_id=? AND ver='l' AND idx=?").bind(n.id, i).first();
+  const x = extraOf(n.is_live ? n.l_extra : n.d_extra);
+  const ver = n.is_live ? 'l' : 'd';
+  const c = await env.DB.prepare('SELECT locked FROM chapters WHERE novel_id=? AND ver=? AND idx=?').bind(n.id, ver, i).first();
   const gate = !!(x.lockAll || (c && c.locked));
   if (!gate) return false;
   return !(await hasChapUnlock(env, request, n.id, i));
@@ -409,8 +410,9 @@ async function audioLockedForUid(env, uid, nidRaw, idx) {
   const i = parseInt(idx, 10); if (!Number.isFinite(i) || i < 0) return true;
   const n = await novelByAnyId(env, nidRaw);
   if (!n) return true;
-  const x = extraOf(n.l_extra);
-  const c = await env.DB.prepare("SELECT locked FROM chapters WHERE novel_id=? AND ver='l' AND idx=?").bind(n.id, i).first();
+  const x = extraOf(n.is_live ? n.l_extra : n.d_extra);
+  const ver = n.is_live ? 'l' : 'd';
+  const c = await env.DB.prepare('SELECT locked FROM chapters WHERE novel_id=? AND ver=? AND idx=?').bind(n.id, ver, i).first();
   const gate = !!(x.lockAll || (c && c.locked));
   if (!gate) return false;
   return !(await hasChapUnlockUid(env, uid, n.id, i));
