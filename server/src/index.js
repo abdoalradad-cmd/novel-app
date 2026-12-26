@@ -344,6 +344,7 @@ async function pdfVerify(env, tok) {
 async function novelByAnyId(env, nidRaw) {
   const s = String(nidRaw || '').trim();
   if (!s) return null;
+  const um = /^u(\d+)$/.exec(s); if (um) s = um[1]; /* 'u26' كانت بتفشل فالبوابة كانت بتقفل الفصل على صاحبه كمان */
   if (/^\d+$/.test(s)) { const r = await env.DB.prepare('SELECT id,l_extra FROM novels WHERE id=?').bind(+s).first(); if (r) return r; }
   try {
     const { results } = await env.DB.prepare("SELECT id,l_extra FROM novels WHERE l_extra LIKE ?").bind('%"siteId":"' + s + '"%').all();
@@ -381,6 +382,38 @@ async function hasUnlock(env, request, nid) {
 }
 
 /* تصريح فصل واحد بالذات (إذن من الإدارة على فصل معيّن) */
+/* نفس فحص الفتح بس بالـ uid — روابط الصوت المؤقتة بتيجي من غير ترويسة Authorization */
+async function hasUnlockUid(env, uid, nid) {
+  uid = +uid || 0; if (!uid) return false;
+  try {
+    const u = await env.DB.prepare('SELECT id,role FROM users WHERE id=?').bind(uid).first();
+    if (!u) return false;
+    if (u.role === 'admin') return true;
+    if (await env.DB.prepare('SELECT 1 AS x FROM novels WHERE id=? AND user_id=?').bind(nid, uid).first()) return true;
+    const keys = ['u' + nid, String(nid)];
+    try { const nr = await env.DB.prepare('SELECT l_extra FROM novels WHERE id=?').bind(nid).first(); const sid = nr ? (extraOf(nr.l_extra).siteId || '') : ''; if (sid) keys.push(sid); } catch (e) {}
+    for (const k of keys) { if (await env.DB.prepare('SELECT 1 AS x FROM purchases WHERE user_id=? AND nid=?').bind(uid, k).first()) return true; }
+    const gk = await grantKeys(env, nid);
+    for (const k of gk) { if (await env.DB.prepare('SELECT 1 AS x FROM grants WHERE user_id=? AND novel_id=? AND chap=-1 AND (exp=0 OR exp>?)').bind(uid, k, Date.now()).first()) return true; }
+  } catch (e) {}
+  return false;
+}
+async function hasChapUnlockUid(env, uid, nid, idx) {
+  if (await hasUnlockUid(env, uid, nid)) return true;
+  const keys = await grantKeys(env, nid);
+  for (const k of keys) { if (await env.DB.prepare('SELECT 1 AS x FROM grants WHERE user_id=? AND novel_id=? AND (chap=-1 OR chap=?) AND (exp=0 OR exp>?)').bind(+uid || 0, k, idx, Date.now()).first()) return true; }
+  return false;
+}
+async function audioLockedForUid(env, uid, nidRaw, idx) {
+  const i = parseInt(idx, 10); if (!Number.isFinite(i) || i < 0) return true;
+  const n = await novelByAnyId(env, nidRaw);
+  if (!n) return true;
+  const x = extraOf(n.l_extra);
+  const c = await env.DB.prepare("SELECT locked FROM chapters WHERE novel_id=? AND ver='l' AND idx=?").bind(n.id, i).first();
+  const gate = !!(x.lockAll || (c && c.locked));
+  if (!gate) return false;
+  return !(await hasChapUnlockUid(env, uid, n.id, i));
+}
 async function hasChapUnlock(env, request, nid, idx) {
   if (await hasUnlock(env, request, nid)) return true;
   if (!request.headers.get('Authorization')) return false;
@@ -3925,11 +3958,11 @@ async function route(request, env) {
 
   /* ----- بث الصوت بالـRange برابط مؤقت (من غير تحميل الجزء كله قبل التشغيل) ----- */
   if ((g = /^\/api\/tts\/part\/(\d+)\/(\d+)$/.exec(path)) && m === 'GET' && url.searchParams.get('k')) {
-    { const tr = await env.DB.prepare('SELECT nid,idx FROM tts_ch WHERE id=?').bind(+g[1]).first();
-      if (!tr) return fail('الجزء مش موجود', 404);
-      if (await audioLockedFor(env, request, tr.nid, tr.idx)) return fail('الفصل مقفول — لازم تشتري الرواية الأول', 403); }
     const tk = await readToken(env, str(url.searchParams.get('k'), 400));
     if (!tk || !tk.tp || !env.TTS_BUCKET) return fail('الرابط منتهي', 403);
+    { const tr = await env.DB.prepare('SELECT nid,idx FROM tts_ch WHERE id=?').bind(+g[1]).first();
+      if (!tr) return fail('الجزء مش موجود', 404);
+      if (await audioLockedForUid(env, tk.uid, tr.nid, tr.idx)) return fail('الفصل مقفول — لازم تشتري الرواية الأول', 403); }
     const rg = request.headers.get('range'); let ext = url.searchParams.get('f') === 'mp3' ? 'mp3' : 'wav';
     let o = await env.TTS_BUCKET.get('c/' + g[1] + '/' + g[2] + '.' + ext, rg ? { range: request.headers } : undefined);
     if (!o) { ext = ext === 'mp3' ? 'wav' : 'mp3'; o = await env.TTS_BUCKET.get('c/' + g[1] + '/' + g[2] + '.' + ext, rg ? { range: request.headers } : undefined); } // المانيفست ممكن يكون قديم بعد الضغط
@@ -4653,7 +4686,11 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     if ((await getTtsConf(env)).hideListen) return fail('الاستماع متوقف مؤقتًا', 403);
     if (!isPremium(user) && !(await getTtsConf(env)).listenAll) return fail('الاستماع لمشتركي Premium', 403);
     const nid = str(url.searchParams.get('nid'), 80), ix = parseInt(url.searchParams.get('idx'), 10);
-    if (await audioLockedFor(env, request, nid, ix)) return fail('الفصل مقفول — لازم تشتري الرواية الأول', 403);
+    if (await audioLockedFor(env, request, nid, ix)) {
+      const nn = await novelByAnyId(env, nid);
+      const px = nn ? cleanPrice(extraOf(nn.l_extra).price) : 0;
+      return json({ status: 'locked', price: px || 0, title: nn ? String(extraOf(nn.l_extra).subtitle || '') : '' }, 402, { 'Cache-Control': 'no-store' });
+    }
     const c = await env.DB.prepare('SELECT id,status,parts,done,nparts,secs,fmt,LENGTH(text) AS total FROM tts_ch WHERE nid=? AND idx=?').bind(nid, ix).first();
     if (!c) return json({ status: 'none' }, 200, { 'Cache-Control': 'no-store' });
     if (c.status === 'done') return json({ status: 'ready', id: c.id, parts: JSON.parse(c.parts), total: c.total, secs: c.secs, fmt: c.fmt === 'mp3' ? 'mp3' : 'wav' }, 200, { 'Cache-Control': 'private, max-age=300' });
