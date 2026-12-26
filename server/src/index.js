@@ -4692,7 +4692,18 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       const px = nn ? cleanPrice(extraOf(nn.l_extra).price) : 0;
       return json({ status: 'locked', price: px || 0, title: nn ? String(extraOf(nn.l_extra).subtitle || '') : '' }, 402, { 'Cache-Control': 'no-store' });
     }
-    const c = await env.DB.prepare('SELECT id,status,parts,done,nparts,secs,fmt,LENGTH(text) AS total FROM tts_ch WHERE nid=? AND idx=?').bind(nid, ix).first();
+    let c = await env.DB.prepare('SELECT id,status,parts,done,nparts,secs,fmt,LENGTH(text) AS total FROM tts_ch WHERE nid=? AND idx=?').bind(nid, ix).first();
+    /* الصوت بيتحفظ بمفتاح الرواية وقت التوليد (siteId القديم أو u<id>) — بنجرب المفتاحين قبل ما نقول مفيش صوت */
+    if (!c) {
+      const nn = await novelByAnyId(env, nid);
+      if (nn) {
+        const cands = ['u' + nn.id, String(extraOf(nn.l_extra).siteId || '')].filter((k) => k && k !== nid);
+        for (const k of cands) {
+          c = await env.DB.prepare('SELECT id,status,parts,done,nparts,secs,fmt,LENGTH(text) AS total FROM tts_ch WHERE nid=? AND idx=?').bind(k, ix).first();
+          if (c) break;
+        }
+      }
+    }
     if (!c) return json({ status: 'none' }, 200, { 'Cache-Control': 'no-store' });
     if (c.status === 'done') return json({ status: 'ready', id: c.id, parts: JSON.parse(c.parts), total: c.total, secs: c.secs, fmt: c.fmt === 'mp3' ? 'mp3' : 'wav' }, 200, { 'Cache-Control': 'private, max-age=300' });
     return json({ status: 'pending', done: c.done, n: c.nparts }, 200, { 'Cache-Control': 'no-store' });
