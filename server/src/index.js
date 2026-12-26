@@ -450,6 +450,10 @@ function cleanNovel(b) {
   extra.galPrice = (b.galPrice === false || b.galPrice == null || b.galPrice === '') ? 0 : cleanPrice(b.galPrice); extra.price = (lockAll || anyLocked || extra.pdfUrl) ? cleanPrice(b.price) : 0; extra.oldPrice = extra.price && cleanPrice(b.oldPrice) > extra.price ? cleanPrice(b.oldPrice) : 0;
   extra.bookOpen = b.bookOpen ? 1 : 0; extra.shippingFee = cleanPrice(b.shippingFee);
   extra.contestName = str(b.contestName, 80).trim();
+  /* روابط شروط الفوز بالكتاب لكل كاتب (بتظهر للقراء في كارت الشروط) */
+  extra.contestProfile = cleanUrl(b.contestProfile);
+  extra.contestPage = cleanUrl(b.contestPage);
+  extra.contestPost = cleanUrl(b.contestPost);
   extra.contestOn = b.contestOn ? 1 : 0;
   extra.contestMax = Math.min(10, Math.max(1, Math.floor(+b.contestMax || 2)));
   extra.contestChance = Math.min(100, Math.max(1, Math.floor(+b.contestChance || 25)));
