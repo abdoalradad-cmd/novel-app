@@ -4691,8 +4691,8 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     const nid = str(url.searchParams.get('nid'), 80), ix = parseInt(url.searchParams.get('idx'), 10);
     if (await audioLockedFor(env, request, nid, ix)) {
       const nn = await novelByAnyId(env, nid);
-      const px = nn ? cleanPrice(extraOf(nn.l_extra).price) : 0;
-      return json({ status: 'locked', price: px || 0, title: nn ? String(extraOf(nn.l_extra).subtitle || '') : '' }, 402, { 'Cache-Control': 'no-store' });
+      const nx = nn ? extraOf(nn.is_live ? nn.l_extra : nn.d_extra) : {};
+      return json({ status: 'locked', price: cleanPrice(nx.price) || 0 }, 402, { 'Cache-Control': 'no-store' });
     }
     let c = await env.DB.prepare('SELECT id,status,parts,done,nparts,secs,fmt,LENGTH(text) AS total FROM tts_ch WHERE nid=? AND idx=?').bind(nid, ix).first();
     /* الصوت بيتحفظ بمفتاح الرواية وقت التوليد (siteId القديم أو u<id>) — بنجرب المفتاحين قبل ما نقول مفيش صوت */
