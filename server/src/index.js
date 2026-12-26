@@ -448,6 +448,7 @@ function cleanNovel(b) {
   if (b.siteId) extra.siteId = str(b.siteId, 80);
   extra.galPrice = (b.galPrice === false || b.galPrice == null || b.galPrice === '') ? 0 : cleanPrice(b.galPrice); extra.price = (lockAll || anyLocked || extra.pdfUrl) ? cleanPrice(b.price) : 0; extra.oldPrice = extra.price && cleanPrice(b.oldPrice) > extra.price ? cleanPrice(b.oldPrice) : 0;
   extra.bookOpen = b.bookOpen ? 1 : 0; extra.shippingFee = cleanPrice(b.shippingFee);
+  extra.contestName = str(b.contestName, 80).trim();
   extra.contestOn = b.contestOn ? 1 : 0;
   extra.contestMax = Math.min(10, Math.max(1, Math.floor(+b.contestMax || 2)));
   extra.contestChance = Math.min(100, Math.max(1, Math.floor(+b.contestChance || 25)));
@@ -503,7 +504,7 @@ const cleanPrice = (v) => { const n = parseFloat(String(v == null ? '' : v).repl
 function extraOf(raw) {
   const x = parseJson(raw);
   return { subtitle: x.subtitle || '', novelStatus: x.novelStatus || 'مستمرة', promoUrl: x.promoUrl || '', pdfUrl: x.pdfUrl || '', grad: GRADS.includes(x.grad) ? x.grad : GRADS[0],
-    icon: ICONS.includes(x.icon) ? x.icon : 'fa-book', allowSharing: x.allowSharing !== false, paper: !!x.paper, password: x.password || '', lockAll: !!x.lockAll, lockPdf: x.lockPdf !== false, pdfKey: String(x.pdfKey || ''), galPrice: cleanPrice(x.galPrice), price: cleanPrice(x.price), oldPrice: cleanPrice(x.oldPrice), bookOpen: x.bookOpen ? 1 : 0, shippingFee: cleanPrice(x.shippingFee), contestOn: x.contestOn ? 1 : 0, contestMax: Math.min(10, Math.max(1, Math.floor(+x.contestMax || 2))), contestChance: Math.min(100, Math.max(1, Math.floor(+x.contestChance || 25))), contestHours: Math.min(168, Math.max(1, Math.floor(+x.contestHours || 12))), siteId: x.siteId || '', rel: Array.isArray(x.rel) ? x.rel.slice(0, 2000).map((n) => +n || 0) : [] };
+    icon: ICONS.includes(x.icon) ? x.icon : 'fa-book', allowSharing: x.allowSharing !== false, paper: !!x.paper, password: x.password || '', lockAll: !!x.lockAll, lockPdf: x.lockPdf !== false, pdfKey: String(x.pdfKey || ''), galPrice: cleanPrice(x.galPrice), price: cleanPrice(x.price), oldPrice: cleanPrice(x.oldPrice), bookOpen: x.bookOpen ? 1 : 0, shippingFee: cleanPrice(x.shippingFee), contestName: x.contestName || '', contestOn: x.contestOn ? 1 : 0, contestMax: Math.min(10, Math.max(1, Math.floor(+x.contestMax || 2))), contestChance: Math.min(100, Math.max(1, Math.floor(+x.contestChance || 25))), contestHours: Math.min(168, Math.max(1, Math.floor(+x.contestHours || 12))), siteId: x.siteId || '', rel: Array.isArray(x.rel) ? x.rel.slice(0, 2000).map((n) => +n || 0) : [] };
 }
 const RESV_ST = ['new', 'confirmed', 'shipped', 'cancelled'];
 const resvOut = (r) => ({ id: r.id, novelId: r.novel_id, siteId: r.site_id, title: r.ntitle, name: r.name, phone: r.phone, whatsapp: r.whatsapp, address: r.address,
@@ -3408,7 +3409,8 @@ async function novelWheelConf(env, nid) {
   const row = await env.DB.prepare('SELECT id,d_title,l_title,is_live,d_extra,l_extra FROM novels WHERE id=?').bind(+m[1]).first();
   if (!row) return null;
   const x = extraOf(row.is_live ? row.l_extra : row.d_extra);
-  const title = String((row.is_live ? row.l_title : row.d_title) || row.l_title || row.d_title || '');
+  const fullTitle = String((row.is_live ? row.l_title : row.d_title) || row.l_title || row.d_title || '');
+  const title = String(x.contestName || '').trim() || fullTitle.split(':')[0].trim();
   return { nid: 'u' + row.id, on: !!x.contestOn, title,
     maxWinners: Math.min(10, Math.max(1, Math.floor(+x.contestMax || 2))),
     chance: Math.min(100, Math.max(1, Math.floor(+x.contestChance || 25))),
@@ -3667,7 +3669,7 @@ async function route(request, env) {
     return json({ novels: results.map((r) => {
       const x = extraOf(r.l_extra);
       return { id: r.id, siteId: x.siteId || '', title: r.l_title, subtitle: x.subtitle, author: r.l_author || r.owner, genre: r.l_genre, tags: parseTags(r.l_tags),
-        synopsis: r.l_synopsis, cover: r.l_cover, novelStatus: x.novelStatus, promoUrl: x.promoUrl, pdfUrl: (x.pdfUrl && !(x.lockPdf !== false && (x.lockAll || chapLocked[r.id]))) ? x.pdfUrl : '', grad: x.grad, icon: x.icon, allowSharing: x.allowSharing, paper: !!x.paper, galPrice: x.galPrice || 0, bookOpen: x.bookOpen ? 1 : 0, shippingFee: x.shippingFee || 0, contestOn: x.contestOn ? 1 : 0, contestMax: x.contestMax || 2, contestChance: x.contestChance || 25, contestHours: x.contestHours || 12, price: x.price, oldPrice: x.oldPrice, locked: !!x.lockAll, pdfLocked: !!(x.pdfUrl && x.lockPdf !== false && (x.lockAll || chapLocked[r.id])),
+        synopsis: r.l_synopsis, cover: r.l_cover, novelStatus: x.novelStatus, promoUrl: x.promoUrl, pdfUrl: (x.pdfUrl && !(x.lockPdf !== false && (x.lockAll || chapLocked[r.id]))) ? x.pdfUrl : '', grad: x.grad, icon: x.icon, allowSharing: x.allowSharing, paper: !!x.paper, galPrice: x.galPrice || 0, bookOpen: x.bookOpen ? 1 : 0, shippingFee: x.shippingFee || 0, contestOn: x.contestOn ? 1 : 0, contestName: x.contestName || '', contestMax: x.contestMax || 2, contestChance: x.contestChance || 25, contestHours: x.contestHours || 12, price: x.price, oldPrice: x.oldPrice, locked: !!x.lockAll, pdfLocked: !!(x.pdfUrl && x.lockPdf !== false && (x.lockAll || chapLocked[r.id])),
         publishedAt: r.published_at, owner: r.owner, uid: r.user_id, wheel: _wid && r.id === _wid ? 1 : 0, chapters: (byNovel[r.id] || []).map((c, i) => (x.rel[i] ? { ...c, release: x.rel[i] } : c)) };
     }) }, 200, { 'Cache-Control': 'public, max-age=60' });
   }
@@ -4759,7 +4761,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
         try {
           const de = JSON.parse(n.extra), le = parseJson(row.l_extra);
           le.galPrice = de.galPrice || 0; le.bookOpen = de.bookOpen ? 1 : 0; le.shippingFee = de.shippingFee || 0;
-          le.contestOn = de.contestOn ? 1 : 0; le.contestMax = de.contestMax || 2; le.contestChance = de.contestChance || 25; le.contestHours = de.contestHours || 12;
+          le.contestOn = de.contestOn ? 1 : 0; le.contestName = de.contestName || ''; le.contestMax = de.contestMax || 2; le.contestChance = de.contestChance || 25; le.contestHours = de.contestHours || 12;
           if (parseJson(row.d_extra).siteId) le.siteId = parseJson(row.d_extra).siteId;
           lExtraUpd = JSON.stringify(le);
         } catch (e) { lExtraUpd = null; }
