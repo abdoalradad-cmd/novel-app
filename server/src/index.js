@@ -342,9 +342,10 @@ async function pdfVerify(env, tok) {
 }
 /* ---- بوابة الصوت: الفصل المقفول مايتسمعش غير للي دافع ---- */
 async function novelByAnyId(env, nidRaw) {
-  const s = String(nidRaw || '').trim();
-  if (!s) return null;
-  const um = /^u(\d+)$/.exec(s); if (um) s = um[1]; /* 'u26' كانت بتفشل فالبوابة كانت بتقفل الفصل على صاحبه كمان */
+  const s0 = String(nidRaw || '').trim();
+  if (!s0) return null;
+  const um = /^u(\d+)$/.exec(s0);
+  const s = um ? um[1] : s0; /* 'u26' كانت بتفشل فالبوابة كانت بتقفل الفصل على صاحبه كمان */
   if (/^\d+$/.test(s)) { const r = await env.DB.prepare('SELECT id,l_extra FROM novels WHERE id=?').bind(+s).first(); if (r) return r; }
   try {
     const { results } = await env.DB.prepare("SELECT id,l_extra FROM novels WHERE l_extra LIKE ?").bind('%"siteId":"' + s + '"%').all();
