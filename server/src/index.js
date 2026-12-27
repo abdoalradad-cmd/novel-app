@@ -3565,6 +3565,12 @@ const MEM_META = {
   loss: { ar: 'ذكرى فقد', pct: 10, pts: 0.1, w: 'wLoss' },
 };
 const MEM_DEF = { on: false, hours: 1, wLove: 25, wWin: 25, wFail: 25, wLoss: 25, ipLock: true };
+/* ⛔ قاعدة ثابتة (متتغيرش): إعدادات المسابقة وكروت اللاعبين ونقطهم ملك صاحب الموقع.
+   ممنوع أي كود يمسح أو يعيد ضبط أو يعمل seed للقيم دي — لا وقت التشغيل، ولا مع النشر،
+   ولا مع ترقية القاعدة، ولا مع تغيير نسخة. القيم الافتراضية (MEM_DEF) بتتقرأ بس
+   لما مفيش صف محفوظ أصلًا، وأول ما يتكتب صف واحد بيبقى هو المرجع ومحدش بيكتب فوقه
+   غير زرار الحفظ بتاع الأدمن. الحذف الوحيد المسموح: زرارين صاحب الموقع
+   («امسح كروتي» / «امسح كل الكروت») + تصفير الأسبوع بيتعمل بالحساب (week) مش بالحذف. */
 function lastWeekdayOfMonthUTC(y, month, wd) {
   const last = new Date(Date.UTC(y, month + 1, 0));
   return last.getUTCDate() - ((last.getUTCDay() - wd + 7) % 7);
@@ -5180,7 +5186,8 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     if (path === '/api/admin/mem' && m === 'GET') {
       const c = await memConf(env), wk = memWeek(Date.now());
       const one = async (sql, ...a) => { const r = await env.DB.prepare(sql).bind(...a).first(); return r ? r.n : 0; };
-      return json({ conf: c, odds: memOdds(c), week: wk, types: MEM_TYPES.map((t) => ({ k: t, ar: MEM_META[t].ar, pct: MEM_META[t].pct, pts: MEM_META[t].pts, w: MEM_META[t].w })),
+      let savedRow = null; try { savedRow = await env.DB.prepare("SELECT v FROM settings WHERE k='mem'").first(); } catch (e) {}
+      return json({ conf: c, saved: !!(savedRow && savedRow.v), odds: memOdds(c), week: wk, types: MEM_TYPES.map((t) => ({ k: t, ar: MEM_META[t].ar, pct: MEM_META[t].pct, pts: MEM_META[t].pts, w: MEM_META[t].w })),
         stats: { cards: await one('SELECT COUNT(*) AS n FROM mem_cards'), lit: await one('SELECT COUNT(*) AS n FROM mem_cards WHERE lit=1'),
           players: await one('SELECT COUNT(DISTINCT uid) AS n FROM mem_cards'), week: await one('SELECT COUNT(*) AS n FROM mem_cards WHERE week=?', wk.key) } },
         200, { 'Cache-Control': 'no-store' });
