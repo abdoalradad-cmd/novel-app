@@ -102,6 +102,15 @@ jobs:
           fi
           echo "contract ok: $(md5sum src/index.js)"
 
+      - name: Snapshot contest data (before deploy)
+        working-directory: server
+        run: |
+          set -e
+          Q="SELECT (SELECT v FROM settings WHERE k='mem') AS mem, (SELECT COUNT(*) FROM mem_cards) AS cards, (SELECT COALESCE(SUM(pts),0) FROM mem_cards WHERE lit=1) AS pts"
+          SNAP=$(npx --yes wrangler@4 d1 execute radpad-db --remote --json --command "$Q" | jq -c '.[0].results[0]')
+          echo "CONTEST_SNAP=$SNAP" >> "$GITHUB_ENV"
+          echo "قبل النشر: $SNAP"
+
       - name: Deploy worker
         working-directory: server
         run: npx --yes wrangler@4 deploy
@@ -125,6 +134,30 @@ jobs:
           echo "::error::فحص ما بعد النشر فشل — /api/wheel/state مش بيرجّع الحقول المطلوبة. آخر رد:"
           echo "$BODY" | head -c 600
           exit 1
+
+      - name: Verify contest data survived the deploy
+        working-directory: server
+        run: |
+          set -e
+          Q="SELECT (SELECT v FROM settings WHERE k='mem') AS mem, (SELECT COUNT(*) FROM mem_cards) AS cards, (SELECT COALESCE(SUM(pts),0) FROM mem_cards WHERE lit=1) AS pts"
+          AFTER=$(npx --yes wrangler@4 d1 execute radpad-db --remote --json --command "$Q" | jq -c '.[0].results[0]')
+          echo "بعد النشر: $AFTER"
+          echo "قبل النشر: $CONTEST_SNAP"
+          B="$CONTEST_SNAP" A="$AFTER" python3 - <<'PY'
+          import json, os
+          b = json.loads(os.environ['B'] or '{}'); a = json.loads(os.environ['A'] or '{}')
+          bad = []
+          if str(b.get('mem')) != str(a.get('mem')): bad.append('إعدادات المسابقة اتغيرت')
+          try:
+              if int(a.get('cards') or 0) < int(b.get('cards') or 0): bad.append('عدد الكروت قل')
+              if float(a.get('pts') or 0) < float(b.get('pts') or 0): bad.append('النقط قلت')
+          except Exception as e:
+              bad.append('مقارنة فشلت: %s' % e)
+          if bad:
+              print('::error::نشر السيرفر مسح/غيّر بيانات المسابقة: ' + ' — '.join(bad))
+              raise SystemExit(1)
+          print('بيانات المسابقة سليمة بعد النشر ✅')
+          PY
 
       - name: Save Firebase key for phone notifications (optional)
         working-directory: server
