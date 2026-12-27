@@ -3589,7 +3589,7 @@ async function memConf(env) {
   const c = { ...MEM_DEF, ...st };
   c.on = !!c.on;
   c.ipLock = c.ipLock !== false;
-  c.hours = Math.min(168, Math.max(1, Math.floor(+c.hours || 1)));
+  c.hours = Math.min(168, Math.max(0.0001, Math.round((+c.hours || 1) * 10000) / 10000));
   MEM_TYPES.forEach((t) => { c[MEM_META[t].w] = Math.min(100, Math.max(0, Math.round(+c[MEM_META[t].w] || 0))); });
   if (c.wLove + c.wWin + c.wFail + c.wLoss <= 0) { c.wLove = c.wWin = c.wFail = c.wLoss = 25; }
   return c;
@@ -3598,6 +3598,14 @@ function memOdds(c) {
   const tot = MEM_TYPES.reduce((a, t) => a + (+c[MEM_META[t].w] || 0), 0) || 1, out = {};
   MEM_TYPES.forEach((t) => { out[t] = Math.round(((+c[MEM_META[t].w] || 0) / tot) * 1000) / 10; });
   return out;
+}
+function memDur(ms) {
+  ms = Math.max(0, +ms || 0);
+  if (ms < 60000) return (Math.round(ms / 100) / 10) + ' ثانية';
+  const m = Math.round(ms / 60000);
+  if (m < 60) return m + ' دقيقة';
+  const h = Math.round(m / 6) / 10;
+  return h + ' ساعة';
 }
 function memPick(c) {
   const w = MEM_TYPES.map((t) => +c[MEM_META[t].w] || 0), tot = w.reduce((a, b) => a + b, 0);
@@ -4400,8 +4408,8 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     if (await tooMany(env, 'mem:' + user.id, 30, 3600000)) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
     const r = await memScratch(env, mc, user, ip, devOf(request));
     if (r.error === 'pending') return json({ error: 'لسه في كارت مفتوح — دوس على البصمة وولّع المصباح الأول', blocked: 'pending', id: r.id }, 409);
-    if (r.error === 'wait') return json({ error: 'استنى — الكارت الجاي بعد ' + Math.max(1, Math.ceil((r.nextAt - Date.now()) / 60000)) + ' دقيقة', blocked: 'wait', nextAt: r.nextAt }, 429);
-    if (r.error === 'other') return json({ error: 'خربشت بحساب تاني خلال آخر ' + durText(mc.hours) + '، متحاولش تغش!', blocked: 'other', nextAt: r.nextAt }, 409);
+    if (r.error === 'wait') { const left = Math.max(0, r.nextAt - Date.now()); return json({ error: 'استنى — الكارت الجاي بعد ' + memDur(left), blocked: 'wait', nextAt: r.nextAt, left }, 429); }
+    if (r.error === 'other') return json({ error: 'خربشت بحساب تاني خلال آخر ' + memDur(mc.hours * 3600000) + '، متحاولش تغش!', blocked: 'other', nextAt: r.nextAt }, 409);
     return json({ ok: true, card: r.card, ...(await memState(env, mc, user)) }, 200, { 'Cache-Control': 'no-store' });
   }
   if (path === '/api/mem/light' && m === 'POST') {
@@ -5181,7 +5189,11 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       const b = await body(request, 2000), cur = await memConf(env), next = { ...cur };
       if (b.on !== undefined) next.on = !!b.on;
       if (b.ipLock !== undefined) next.ipLock = !!b.ipLock;
-      if (b.hours !== undefined) next.hours = Math.min(168, Math.max(1, Math.floor(+b.hours || 1)));
+      if (b.hours !== undefined) {
+        const hv = +b.hours;
+        if (!(hv > 0)) return fail('المدة لازم تكون أكبر من صفر (بتاخد كسور، مثال 0.0001)');
+        next.hours = Math.min(168, Math.max(0.0001, Math.round(hv * 10000) / 10000));
+      }
       for (const t of MEM_TYPES) {
         const k = MEM_META[t].w;
         if (b[k] !== undefined) {
