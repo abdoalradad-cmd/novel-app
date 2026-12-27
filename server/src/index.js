@@ -4876,6 +4876,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
           const de = JSON.parse(n.extra), le = parseJson(row.l_extra);
           le.galPrice = de.galPrice || 0; le.bookOpen = de.bookOpen ? 1 : 0; le.shippingFee = de.shippingFee || 0;
           le.contestOn = de.contestOn ? 1 : 0; le.contestName = de.contestName || ''; le.contestMax = de.contestMax || 2; le.contestChance = de.contestChance || 25; le.contestHours = de.contestHours || 12;
+          le.contestProfile = de.contestProfile || ''; le.contestPage = de.contestPage || ''; le.contestPost = de.contestPost || '';
           if (parseJson(row.d_extra).siteId) le.siteId = parseJson(row.d_extra).siteId;
           lExtraUpd = JSON.stringify(le);
         } catch (e) { lExtraUpd = null; }
