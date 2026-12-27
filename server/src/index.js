@@ -3718,6 +3718,20 @@ async function route(request, env) {
   }
 
   if (path === '/api/novels' && m === 'GET') {
+    /* كاش مربوط برقم التغيير nvver: أي نشر أو تعديل بيزوّد الرقم => مفتاح كاش جديد => القايمة الجديدة فورًا.
+       الطلبات المتكررة على قايمة ما اتغيّرتش بتتخدم من الكاش من غير ما تلمس D1 (كانت بتلمس ~570 صف لكل طلب).
+       المفتاح فيه الرقم، فالاحتياطي مش محتاج مدة قصيرة؛ بنخزّن ٢٤ ساعة والرد للعميل زي ما هو ٦٠ ثانية.
+       لو رقم التغيير ما اتقراش، بنكمل من غير كاش خالص. */
+    let nvKey = null;
+    try { const vr = await env.DB.prepare("SELECT v FROM settings WHERE k='nvver'").first(); nvKey = (vr && vr.v != null) ? String(vr.v) : null; } catch (e) { nvKey = null; }
+    let cacheKey = null;
+    if (nvKey) {
+      cacheKey = new Request('https://radpad-cache.internal/novels?nv=' + encodeURIComponent(nvKey), { method: 'GET' });
+      try {
+        const hit = await caches.default.match(cacheKey);
+        if (hit) { const h = new Headers(hit.headers); h.set('Cache-Control', 'public, max-age=60'); h.set('X-Rp-Novels-Cache', 'hit'); return new Response(hit.body, { status: 200, headers: h }); }
+      } catch (e) {}
+    }
     const { results } = await env.DB.prepare(
       `SELECT n.id,n.user_id,n.l_title,n.l_author,n.l_genre,n.l_tags,n.l_synopsis,n.l_cover,n.l_extra,n.published_at,u.name AS owner
        FROM novels n JOIN users u ON u.id=n.user_id WHERE n.is_live=1 AND n.hidden=0 ORDER BY n.published_at DESC LIMIT 500`).all();
@@ -3727,12 +3741,17 @@ async function route(request, env) {
     const chapLocked = {};
     chs.forEach((c) => { (byNovel[c.novel_id] = byNovel[c.novel_id] || []).push({ title: c.title, locked: !!c.locked }); if (c.locked) chapLocked[c.novel_id] = true; });
     const _wc = await wheelConf(env), _wid = _wc.on ? await wheelNovelId(env, _wc) : 0;
-    return json({ novels: results.map((r) => {
+    const payload = { novels: results.map((r) => {
       const x = extraOf(r.l_extra);
       return { id: r.id, siteId: x.siteId || '', title: r.l_title, subtitle: x.subtitle, author: r.l_author || r.owner, genre: r.l_genre, tags: parseTags(r.l_tags),
         synopsis: r.l_synopsis, cover: r.l_cover, novelStatus: x.novelStatus, promoUrl: x.promoUrl, pdfUrl: (x.pdfUrl && !(x.lockPdf !== false && (x.lockAll || chapLocked[r.id]))) ? x.pdfUrl : '', grad: x.grad, icon: x.icon, allowSharing: x.allowSharing, paper: !!x.paper, galPrice: x.galPrice || 0, bookOpen: x.bookOpen ? 1 : 0, shippingFee: x.shippingFee || 0, contestOn: x.contestOn ? 1 : 0, contestName: x.contestName || '', contestMax: x.contestMax || 2, contestChance: x.contestChance || 25, contestHours: x.contestHours || 12, price: x.price, oldPrice: x.oldPrice, locked: !!x.lockAll, pdfLocked: !!(x.pdfUrl && x.lockPdf !== false && (x.lockAll || chapLocked[r.id])),
         publishedAt: r.published_at, owner: r.owner, uid: r.user_id, wheel: _wid && r.id === _wid ? 1 : 0, chapters: (byNovel[r.id] || []).map((c, i) => (x.rel[i] ? { ...c, release: x.rel[i] } : c)) };
-    }) }, 200, { 'Cache-Control': 'public, max-age=60' });
+    }) };
+    const res = json(payload, 200, { 'Cache-Control': 'public, max-age=60', 'X-Rp-Novels-Cache': 'miss' });
+    if (cacheKey) {
+      try { const cp = res.clone(); const h = new Headers(cp.headers); h.set('Cache-Control', 'public, max-age=86400'); await caches.default.put(cacheKey, new Response(cp.body, { status: 200, headers: h })); } catch (e) {}
+    }
+    return res;
   }
   /* ---------- حجز معرض الكتاب (عام): السعر ومصاريف الشحن بيتاخدوا من الرواية نفسها ---------- */
   if (path === '/api/reservations' && m === 'POST') {
@@ -4299,6 +4318,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       le.contestProfile = de.contestProfile || ''; le.contestPost = de.contestPost || ''; le.contestPage = de.contestPage || '';
       await env.DB.prepare('UPDATE novels SET l_extra=? WHERE id=?').bind(JSON.stringify(le), id).run();
     }
+    await bumpNvVer(env); /* إعدادات المسابقة بتظهر جوه قايمة الروايات => لازم رقم التغيير يتغيّر عشان الكاش يتجدّد */
     return json({ ok: true, id, max: de.contestMax, chance: de.contestChance, hours: de.contestHours,
       profile: de.contestProfile || '', post: de.contestPost || '', page: de.contestPage || '' });
   }
