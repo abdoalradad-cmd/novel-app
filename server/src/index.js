@@ -135,7 +135,7 @@ async function trendCmtDel(env, row) {
 
 /* ---------- ترقية القاعدة تلقائيًا (للقواعد القديمة) ---------- */
 let migrated = false;
-const SCHEMA_V = 12;
+const SCHEMA_V = 13; /* 13: جداول مسابقة الذكريات */
 async function ensureSchema(env) {
   if (migrated) return;
   try { const r = await env.DB.prepare("SELECT v FROM settings WHERE k='schema_v'").first(); if (r && r.v && JSON.parse(r.v).v === SCHEMA_V) { migrated = true; return; } } catch (e) {}
