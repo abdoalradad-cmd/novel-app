@@ -98,3 +98,13 @@ CREATE INDEX IF NOT EXISTS idx_wheel_boxes_uid ON wheel_boxes(uid, ts);
 CREATE TABLE IF NOT EXISTS reservations (id INTEGER PRIMARY KEY AUTOINCREMENT, novel_id INTEGER NOT NULL, site_id TEXT NOT NULL DEFAULT '', user_id INTEGER NOT NULL DEFAULT 0, author_id INTEGER NOT NULL DEFAULT 0, ntitle TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', whatsapp TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', price REAL NOT NULL DEFAULT 0, shipping REAL NOT NULL DEFAULT 0, total REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'new', seen INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_resv_author ON reservations(author_id, seen);
 CREATE INDEX IF NOT EXISTS idx_resv_novel ON reservations(novel_id, created_at);
+
+/* ---------- مسابقة الذكريات (مخفية — كروت الخربشة والمصابيح) ---------- */
+CREATE TABLE IF NOT EXISTS mem_cards (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, ip TEXT NOT NULL DEFAULT '', dev TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT 'love', pts REAL NOT NULL DEFAULT 0, week TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL DEFAULT 0, lit INTEGER NOT NULL DEFAULT 0, lit_ts INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_mem_cards_uid ON mem_cards(uid, ts);
+CREATE INDEX IF NOT EXISTS idx_mem_cards_week ON mem_cards(week, uid);
+
+/* ---------- مسابقة الذكريات: تجميع نقاط الأسبوع + نتيجة الأسبوع المجمّدة ---------- */
+CREATE TABLE IF NOT EXISTS mem_scores (week TEXT NOT NULL, uid INTEGER NOT NULL, pts REAL NOT NULL DEFAULT 0, n INTEGER NOT NULL DEFAULT 0, first_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (week, uid));
+CREATE INDEX IF NOT EXISTS idx_mem_scores_week ON mem_scores(week, pts);
+CREATE TABLE IF NOT EXISTS mem_weeks (week TEXT PRIMARY KEY, top TEXT NOT NULL DEFAULT '[]', ts INTEGER NOT NULL DEFAULT 0);
