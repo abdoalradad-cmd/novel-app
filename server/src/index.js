@@ -271,7 +271,10 @@ async function ensureSchema(env) {
       env.DB.prepare('CREATE TABLE IF NOT EXISTS novel_wheel_gate (nid TEXT NOT NULL, uid INTEGER NOT NULL, k TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (nid, uid, k))'),
       env.DB.prepare('CREATE TABLE IF NOT EXISTS mem_cards (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, ip TEXT NOT NULL DEFAULT \'\', dev TEXT NOT NULL DEFAULT \'\', type TEXT NOT NULL DEFAULT \'love\', pts REAL NOT NULL DEFAULT 0, week TEXT NOT NULL DEFAULT \'\', ts INTEGER NOT NULL DEFAULT 0, lit INTEGER NOT NULL DEFAULT 0, lit_ts INTEGER NOT NULL DEFAULT 0)'),
       env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_mem_cards_uid ON mem_cards(uid, ts)'),
-      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_mem_cards_week ON mem_cards(week, uid)')
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_mem_cards_week ON mem_cards(week, uid)'),
+      env.DB.prepare('CREATE TABLE IF NOT EXISTS mem_scores (week TEXT NOT NULL, uid INTEGER NOT NULL, pts REAL NOT NULL DEFAULT 0, n INTEGER NOT NULL DEFAULT 0, first_ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (week, uid))'),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_mem_scores_week ON mem_scores(week, pts)'),
+      env.DB.prepare('CREATE TABLE IF NOT EXISTS mem_weeks (week TEXT PRIMARY KEY, top TEXT NOT NULL DEFAULT \'[]\', ts INTEGER NOT NULL DEFAULT 0)')
     ]);
   } catch (e) {}
   try { await env.DB.prepare("INSERT INTO settings (k,v) VALUES ('schema_v',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(JSON.stringify({ v: SCHEMA_V })).run(); } catch (e) {}
@@ -3621,37 +3624,68 @@ function memPick(c) {
   for (let i = 0; i < MEM_TYPES.length; i++) { r -= w[i]; if (r < 0) return MEM_TYPES[i]; }
   return MEM_TYPES[MEM_TYPES.length - 1];
 }
+/* لوحة الأسبوع بتتقرأ من جدول تجميع (سطر لكل لاعب) — مش من مسح كل كروت الأسبوع.
+   الكروت هي المصدر الأصلي، والتجميع بيتعاد بناؤه منها في أي وقت (POST /api/admin/mem/rebuild). */
+async function memScore(env, week, uid) {
+  try {
+    const r = await env.DB.prepare('SELECT COALESCE(SUM(pts),0) AS p, COUNT(*) AS n, COALESCE(MIN(lit_ts),0) AS f FROM mem_cards WHERE week=? AND uid=? AND lit=1').bind(week, uid).first();
+    if (!r || !r.n) { await env.DB.prepare('DELETE FROM mem_scores WHERE week=? AND uid=?').bind(week, uid).run(); return; }
+    await env.DB.prepare('INSERT INTO mem_scores (week,uid,pts,n,first_ts) VALUES (?,?,?,?,?) ON CONFLICT(week,uid) DO UPDATE SET pts=excluded.pts,n=excluded.n,first_ts=excluded.first_ts').bind(week, uid, r.p, r.n, r.f).run();
+  } catch (e) {}
+}
+async function memRebuild(env) {
+  await env.DB.prepare('DELETE FROM mem_scores').run();
+  await env.DB.prepare('INSERT INTO mem_scores (week,uid,pts,n,first_ts) SELECT week,uid,COALESCE(SUM(pts),0),COUNT(*),COALESCE(MIN(lit_ts),0) FROM mem_cards WHERE lit=1 GROUP BY week,uid').run();
+  return true;
+}
+/* تجميد نتيجة الأسبوع اللي خلص: بتتحسب مرة واحدة وتثبت، فأي ولعة متأخرة مش بتغيّر نتيجة أسبوع منتهي */
+async function memFreeze(env, wk) {
+  try {
+    const ex = await env.DB.prepare('SELECT week FROM mem_weeks WHERE week=?').bind(wk.key).first();
+    if (ex) return;
+    const { results } = await env.DB.prepare('SELECT s.uid,u.name,u.avatar,s.pts AS p FROM mem_scores s LEFT JOIN users u ON u.id=s.uid WHERE s.week=? AND s.pts>0 ORDER BY s.pts DESC, s.first_ts ASC LIMIT 2').bind(wk.key).all();
+    const top = (results || []).map((r, i) => ({ rank: i + 1, name: r.name || 'قارئ', avatar: r.avatar || '', pts: r.p, week: wk.key }));
+    await env.DB.prepare('INSERT OR IGNORE INTO mem_weeks (week,top,ts) VALUES (?,?,?)').bind(wk.key, JSON.stringify(top), Date.now()).run();
+  } catch (e) {}
+}
 async function memState(env, c, me) {
   const now = Date.now(), wk = memWeek(now), cd = c.hours * 3600000;
   const last = await env.DB.prepare('SELECT id,type,pts,week,ts,lit,lit_ts FROM mem_cards WHERE uid=? ORDER BY ts DESC LIMIT 1').bind(me.id).first();
   const sum = await env.DB.prepare('SELECT COALESCE(SUM(pts),0) AS p, COUNT(*) AS n FROM mem_cards WHERE uid=? AND week=? AND lit=1').bind(me.id, wk.key).first();
   const nextAt = last ? last.ts + cd : 0;
+  const pendOk = !!(last && !last.lit && (now - last.ts) < cd);
   const out = {
     on: !!c.on, hidden: !c.on, hours: c.hours, odds: memOdds(c), now,
     types: MEM_TYPES.map((t) => ({ k: t, ar: MEM_META[t].ar, pct: MEM_META[t].pct, pts: MEM_META[t].pts })),
     week: { key: wk.key, start: wk.start, end: wk.end },
     me: {
       id: me.id, name: me.name, pts: Math.round(((sum && sum.p) || 0) * 100) / 100, lit: (sum && sum.n) || 0,
-      canScratch: !(nextAt > now), nextAt, left: Math.max(0, nextAt - now),
-      pending: (last && !last.lit) ? { id: last.id, type: last.type, pts: last.pts, ts: last.ts } : null,
+      canScratch: !pendOk && !(nextAt > now), nextAt, left: Math.max(0, nextAt - now),
+      pending: pendOk ? { id: last.id, type: last.type, pts: last.pts, ts: last.ts } : null,
       last: last ? { id: last.id, type: last.type, pts: last.pts, lit: !!last.lit, ts: last.ts } : null,
     },
     board: [], winners: [],
   };
   try {
-    const { results: top } = await env.DB.prepare('SELECT c.uid,u.name,u.avatar,ROUND(SUM(c.pts),2) AS p,COUNT(*) AS n FROM mem_cards c LEFT JOIN users u ON u.id=c.uid WHERE c.week=? AND c.lit=1 GROUP BY c.uid ORDER BY p DESC, MIN(c.lit_ts) ASC LIMIT 10').bind(wk.key).all();
+    const { results: top } = await env.DB.prepare('SELECT s.uid,u.name,u.avatar,ROUND(s.pts,2) AS p,s.n FROM mem_scores s LEFT JOIN users u ON u.id=s.uid WHERE s.week=? ORDER BY s.pts DESC, s.first_ts ASC LIMIT 10').bind(wk.key).all();
     out.board = top.map((r, i) => ({ rank: i + 1, name: r.name || 'قارئ', avatar: r.avatar || '', pts: r.p, n: r.n }));
   } catch (e) {}
   try {
     const pw = memPrevWeek(wk);
-    const { results: win } = await env.DB.prepare('SELECT c.uid,u.name,u.avatar,ROUND(SUM(c.pts),2) AS p FROM mem_cards c LEFT JOIN users u ON u.id=c.uid WHERE c.week=? AND c.lit=1 GROUP BY c.uid ORDER BY p DESC, MIN(c.lit_ts) ASC LIMIT 2').bind(pw.key).all();
-    out.winners = win.map((r, i) => ({ rank: i + 1, name: r.name || 'قارئ', avatar: r.avatar || '', pts: r.p, week: pw.key }));
+    await memFreeze(env, pw);
+    const wr = await env.DB.prepare('SELECT top FROM mem_weeks WHERE week=?').bind(pw.key).first();
+    try { out.winners = JSON.parse((wr && wr.top) || '[]'); } catch (e) { out.winners = []; }
   } catch (e) {}
   return out;
 }
 async function memScratch(env, c, me, ip, dev) {
   const now = Date.now(), wk = memWeek(now), cd = c.hours * 3600000;
-  const last = await env.DB.prepare('SELECT id,ts,lit FROM mem_cards WHERE uid=? ORDER BY ts DESC LIMIT 1').bind(me.id).first();
+  let last = await env.DB.prepare('SELECT id,ts,lit FROM mem_cards WHERE uid=? ORDER BY ts DESC LIMIT 1').bind(me.id).first();
+  /* كارت قديم لسه مش مولّع وعدّت مدته: بنشيله ونفتح واحد جديد — اللاعب مايتقفلش للأبد */
+  if (last && !last.lit && now - last.ts >= cd) {
+    try { await env.DB.prepare('DELETE FROM mem_cards WHERE id=? AND uid=? AND lit=0').bind(last.id, me.id).run(); } catch (e) {}
+    last = null;
+  }
   if (last && !last.lit) return { error: 'pending', id: last.id };
   if (last && now - last.ts < cd) return { error: 'wait', nextAt: last.ts + cd };
   if (c.ipLock && ip && ip !== 'x') {
@@ -3663,11 +3697,53 @@ async function memScratch(env, c, me, ip, dev) {
   const r = await env.DB.prepare('INSERT INTO mem_cards (uid,ip,dev,type,pts,week,ts,lit,lit_ts) VALUES (?,?,?,?,?,?,?,0,0)').bind(me.id, ip, dev, type, pts, wk.key, now).run();
   return { ok: true, card: { id: r.meta.last_row_id, type, pts, week: wk.key, ts: now } };
 }
+/* الـ٣ ثواني بتتحقق على السيرفر — مش في الواجهة بس */
+const MEM_HOLD_MS = 2800;
 async function memLight(env, me, id) {
-  const row = await env.DB.prepare('SELECT id,type,pts,lit,week FROM mem_cards WHERE id=? AND uid=?').bind(id, me.id).first();
+  const row = await env.DB.prepare('SELECT id,type,pts,lit,week,ts FROM mem_cards WHERE id=? AND uid=?').bind(id, me.id).first();
   if (!row) return { error: 'missing' };
-  if (!row.lit) await env.DB.prepare('UPDATE mem_cards SET lit=1, lit_ts=? WHERE id=? AND uid=? AND lit=0').bind(Date.now(), id, me.id).run();
+  const now = Date.now(), age = now - (+row.ts || 0);
+  if (!row.lit && age < MEM_HOLD_MS) return { error: 'early', wait: MEM_HOLD_MS - age };
+  if (!row.lit) {
+    const up = await env.DB.prepare('UPDATE mem_cards SET lit=1, lit_ts=? WHERE id=? AND uid=? AND lit=0').bind(now, id, me.id).run();
+    if (up && up.meta && up.meta.changes) await memScore(env, row.week, me.id);
+  }
   return { ok: true, card: { id: row.id, type: row.type, pts: row.pts, week: row.week }, already: !!row.lit };
+}
+/* معرّف جهاز موقّع من السيرفر: العميل مايقدرش يزوّره ولا يشيله زي الهيدر القديم */
+async function signDev(env, d, uid) {
+  const body = b64u(enc.encode(JSON.stringify({ d, u: uid, e: Date.now() + 400 * 86400000 })));
+  const sig = await crypto.subtle.sign('HMAC', await getKey(env), enc.encode('dev|' + body));
+  return body + '.' + b64u(sig);
+}
+async function readDev(env, t) {
+  try {
+    const parts = String(t).split('.');
+    if (parts.length !== 2) return null;
+    const ok = await crypto.subtle.verify('HMAC', await getKey(env), unb64u(parts[1]), enc.encode('dev|' + parts[0]));
+    if (!ok) return null;
+    const p = JSON.parse(new TextDecoder().decode(unb64u(parts[0])));
+    return (p && p.e > Date.now()) ? p : null;
+  } catch (e) { return null; }
+}
+async function memDevId(env, request, user) {
+  const p = await readDev(env, request.headers.get('X-Dev-Sig') || '');
+  return (p && p.u === user.id && /^[A-Za-z0-9_-]{8,64}$/.test(String(p.d || ''))) ? String(p.d) : '';
+}
+async function memDevMint(env, user) {
+  try {
+    const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM attempts WHERE k=? AND ts>?').bind('devmint:' + user.id, Date.now() - 86400000).first();
+    if ((cnt ? cnt.n : 0) >= 3) {
+      const last = await env.DB.prepare('SELECT dev FROM dev_accts WHERE uid=? ORDER BY ts DESC LIMIT 1').bind(user.id).first();
+      if (last && last.dev) return String(last.dev);
+    }
+  } catch (e) {}
+  const a = new Uint32Array(4);
+  crypto.getRandomValues(a);
+  const d = ('dv' + Array.from(a).map((x) => x.toString(36)).join('')).slice(0, 24);
+  try { await env.DB.prepare('INSERT OR IGNORE INTO dev_accts (dev,uid,ts) VALUES (?,?,?)').bind(d, user.id, Date.now()).run(); } catch (e) {}
+  try { await noteAttempt(env, 'devmint:' + user.id); } catch (e) {}
+  return d;
 }
 
 async function route(request, env) {
@@ -4403,16 +4479,26 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     return json({ ok: true, result, letter, won, pendingWin, ...(await wheelState(env, user, ip, dev)) }, 200, { 'Cache-Control': 'no-store' });
   }
   /* ---------- مسابقة الذكريات (مخفية): مفيش أي قارئ بيوصلها وهي مقفولة ---------- */
+  if (path === '/api/mem/dev' && m === 'POST') {
+    const d = await memDevMint(env, user);
+    return json({ ok: true, sig: await signDev(env, d, user.id) }, 200, { 'Cache-Control': 'no-store' });
+  }
   if (path === '/api/mem/state' && m === 'GET') {
     const mc = await memConf(env);
     if (!mc.on && user.role !== 'admin') return fail('مش موجود', 404);
+    if (await tooMany(env, 'mems:' + user.id, 240, 3600000) || await tooMany(env, 'memsip:' + ip, 900, 3600000)) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
+    await noteAttempt(env, 'mems:' + user.id);
     return json(await memState(env, mc, user), 200, { 'Cache-Control': 'no-store' });
   }
   if (path === '/api/mem/scratch' && m === 'POST') {
     const mc = await memConf(env);
     if (!mc.on && user.role !== 'admin') return fail('مش موجود', 404);
-    if (await tooMany(env, 'mem:' + user.id, 30, 3600000)) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
-    const r = await memScratch(env, mc, user, ip, devOf(request));
+    if (await tooMany(env, 'mem:' + user.id, 30, 3600000) || await tooMany(env, 'memip:' + ip, 60, 3600000)) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
+    await noteAttempt(env, 'mem:' + user.id);
+    await noteAttempt(env, 'memip:' + ip);
+    const sdev = await memDevId(env, request, user);
+    if (!sdev) return json({ error: 'لحظة واحدة — بنجهّز جهازك', blocked: 'needdev' }, 409);
+    const r = await memScratch(env, mc, user, ip, sdev);
     if (r.error === 'pending') return json({ error: 'لسه في كارت مفتوح — دوس على البصمة وولّع المصباح الأول', blocked: 'pending', id: r.id }, 409);
     if (r.error === 'wait') { const left = Math.max(0, r.nextAt - Date.now()); return json({ error: 'استنى — الكارت الجاي بعد ' + memDur(left), blocked: 'wait', nextAt: r.nextAt, left }, 429); }
     if (r.error === 'other') return json({ error: 'خربشت بحساب تاني خلال آخر ' + memDur(mc.hours * 3600000) + '، متحاولش تغش!', blocked: 'other', nextAt: r.nextAt }, 409);
@@ -4421,8 +4507,13 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
   if (path === '/api/mem/light' && m === 'POST') {
     const mc = await memConf(env);
     if (!mc.on && user.role !== 'admin') return fail('مش موجود', 404);
+    if (await tooMany(env, 'meml:' + user.id, 180, 3600000) || await tooMany(env, 'memlip:' + ip, 400, 3600000)) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
+    await noteAttempt(env, 'meml:' + user.id);
+    const sdev2 = await memDevId(env, request, user);
+    if (!sdev2) return json({ error: 'لحظة واحدة — بنجهّز جهازك', blocked: 'needdev' }, 409);
     const b = await body(request, 400), id = Math.floor(+b.id || 0);
     const r = await memLight(env, user, id);
+    if (r.error === 'early') return json({ error: 'لسه — استمر ضاغط على البصمة ٣ ثواني', blocked: 'early', wait: r.wait }, 409);
     if (r.error) return fail('الكارت مش موجود', 404);
     return json({ ok: true, card: r.card, already: !!r.already, ...(await memState(env, mc, user)) }, 200, { 'Cache-Control': 'no-store' });
   }
@@ -5213,12 +5304,17 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       await setSetting(env, 'mem', { on: next.on, hours: next.hours, ipLock: next.ipLock, wLove: next.wLove, wWin: next.wWin, wFail: next.wFail, wLoss: next.wLoss });
       return json({ ok: true, conf: await memConf(env), odds: memOdds(next) });
     }
+    if (path === '/api/admin/mem/rebuild' && m === 'POST') {
+      await memRebuild(env);
+      return json({ ok: true, scores: await (async () => { try { const r = await env.DB.prepare('SELECT COUNT(*) AS n FROM mem_scores').first(); return (r && r.n) || 0; } catch (e) { return 0; } })() });
+    }
     if (path === '/api/admin/mem/reset' && m === 'POST') {
       const b = await body(request, 400), what = String(b.what || ''), now = Date.now();
       let done = 0;
       if (what === 'mine') { const r = await env.DB.prepare('DELETE FROM mem_cards WHERE uid=?').bind(user.id).run(); done = (r && r.meta && r.meta.changes) || 0; }
       else if (what === 'all') { const r = await env.DB.prepare('DELETE FROM mem_cards').run(); done = (r && r.meta && r.meta.changes) || 0; }
       else if (what === 'week') { const r = await env.DB.prepare('DELETE FROM mem_cards WHERE week=?').bind(memWeek(now).key).run(); done = (r && r.meta && r.meta.changes) || 0; }
+      try { await memRebuild(env); } catch (e) {}
       return json({ ok: true, done });
     }
     if (path === '/api/admin/site' && m === 'GET') { const st = (await getSetting(env, 'site_pub')) || {}; return json({ site: st }); }
