@@ -3274,7 +3274,7 @@ async function maintenanceDue(env, ms) {
 }
 
 /* ---------- كاش الحافة: endpoints عامة بتتقرا كتير (ثواني قليلة) ---------- */
-const EDGE_TTL = { '/api/reads/chapters': 60, '/api/novels': 60, '/api/novels/ver': 5, '/api/site-covers': 300, '/api/trending': 300, '/api/authors': 300, '/api/reads': 120, '/api/tts/ready': 300, '/api/premium-info': 300, '/api/bcast': 30, '/api/news': 120, '/api/fans': 120 };
+const EDGE_TTL = { '/api/reads/chapters': 60, '/api/novels': 60, '/api/novels/ver': 5, '/api/site-covers': 300, '/api/trending': 300, '/api/authors': 300, '/api/reads': 120, '/api/tts/ready': 60, '/api/premium-info': 300, '/api/bcast': 30, '/api/news': 120, '/api/fans': 120 };
 
 /* ---------- الراوتر ---------- */
 export default {
@@ -5621,6 +5621,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
         env.DB.prepare("INSERT OR IGNORE INTO tts_notify_gen (nid,idx,ch_id,ts,res) SELECT ?,?,?,?,'' WHERE EXISTS(SELECT 1 FROM tts_ch WHERE id=? AND nid=? AND idx=?)").bind(nid, ix, st.ch_id, now, st.ch_id, nid, ix),
       ]);
       if (!(rb[0] && rb[0].meta && rb[0].meta.changes)) { await release('تغيّر متزامن أثناء الاعتماد'); return fail('الفصل اتغيّر أثناء الاعتماد — حدّث الصفحة وحاول تاني', 409); }
+      await bumpNvVer(env); // فصل بقى صوته جاهز: رقم التغيير يتغيّر علشان شارة «صوتية» تظهر على الكارت من غير أي خطوة يدوية
       let res = 'dup';
       if (rb[2] && rb[2].meta && rb[2].meta.changes) {
         const cl = await env.DB.prepare("UPDATE tts_notify_gen SET res='working' WHERE nid=? AND idx=? AND ch_id=? AND res=''").bind(nid, ix, st.ch_id).run(); // ادعاء قبل الاستدعاء الخارجي: التوقف بعد قبول المزوّد وقبل الكتابة النهائية يترك 'working' مرئيًا ولا يُعاد تلقائيًا
@@ -5655,6 +5656,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       else if (op === 'end') { const mx = await env.DB.prepare('SELECT COALESCE(MAX(ord),0) AS m FROM tts_ch').first(); await env.DB.prepare('UPDATE tts_ch SET ord=? WHERE id=?').bind(mx.m + 1, c.id).run(); }
       else if (op === 'del') { await wipe(); await env.DB.prepare('DELETE FROM tts_ch WHERE id=?').bind(c.id).run(); }
       else return fail('عملية غير معروفة');
+      await bumpNvVer(env); // تغيير حالة الصوت بيغيّر العدّاد على الكروت
       return json({ ok: true, ...(await ttsStats(env)) });
     }
     if (path === '/api/admin/tts/front' && m === 'POST') {
@@ -5850,7 +5852,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       const b = await body(request, 500), nid = str(b.nid, 80);
       if ((await ttsKeep(env, null)).has(nid)) return fail('الرواية دي محمية من المسح.');
       await ttsWipeNovel(env, nid);
-      await env.DB.prepare('DELETE FROM tts_ch WHERE nid=?').bind(nid).run(); return json({ ok: true, ...(await ttsStats(env)) });
+      await env.DB.prepare('DELETE FROM tts_ch WHERE nid=?').bind(nid).run(); await bumpNvVer(env); return json({ ok: true, ...(await ttsStats(env)) });
     }
     // تحديد المزوّد (جوجل / Azure) لرواية. redo = مسح الصوت الجاهز وتحويلها من الأول بالمزوّد ده
     if (path === '/api/admin/tts/provider' && m === 'POST') {
