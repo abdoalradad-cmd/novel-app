@@ -3678,7 +3678,7 @@ async function memState(env, c, me) {
   } catch (e) {}
   return out;
 }
-async function memScratch(env, c, me, ip, dev) {
+async function memScratch(env, c, me, ip, dev, rawdev) {
   const now = Date.now(), wk = memWeek(now), cd = c.hours * 3600000;
   let last = await env.DB.prepare('SELECT id,ts,lit FROM mem_cards WHERE uid=? ORDER BY ts DESC LIMIT 1').bind(me.id).first();
   /* كارت قديم لسه مش مولّع وعدّت مدته: بنشيله ونفتح واحد جديد — اللاعب مايتقفلش للأبد */
@@ -3689,8 +3689,10 @@ async function memScratch(env, c, me, ip, dev) {
   if (last && !last.lit) return { error: 'pending', id: last.id };
   if (last && now - last.ts < cd) return { error: 'wait', nextAt: last.ts + cd };
   if (c.ipLock && ip && ip !== 'x') {
-    const q = dev ? 'SELECT uid,ts FROM mem_cards WHERE uid<>? AND ts>? AND (ip=? OR dev=?) ORDER BY ts DESC LIMIT 1' : 'SELECT uid,ts FROM mem_cards WHERE uid<>? AND ts>? AND ip=? ORDER BY ts DESC LIMIT 1';
-    const row = dev ? await env.DB.prepare(q).bind(me.id, now - cd, ip, dev).first() : await env.DB.prepare(q).bind(me.id, now - cd, ip).first();
+    /* القفل بيطابق: نفس الـIP، أو نفس معرّف الجهاز الموقّع، أو نفس الهيدر القديم (للأجهزة القديمة) */
+    const d2 = rawdev || dev || '';
+    const q = 'SELECT uid,ts FROM mem_cards WHERE uid<>? AND ts>? AND (ip=? OR dev IN (?,?)) ORDER BY ts DESC LIMIT 1';
+    const row = await env.DB.prepare(q).bind(me.id, now - cd, ip, dev || '', d2).first();
     if (row) return { error: 'other', nextAt: row.ts + cd };
   }
   const type = memPick(c), pts = MEM_META[type].pts;
@@ -4496,9 +4498,10 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     if (await tooMany(env, 'mem:' + user.id, 30, 3600000) || await tooMany(env, 'memip:' + ip, 60, 3600000)) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
     await noteAttempt(env, 'mem:' + user.id);
     await noteAttempt(env, 'memip:' + ip);
-    const sdev = await memDevId(env, request, user);
-    if (!sdev) return json({ error: 'لحظة واحدة — بنجهّز جهازك', blocked: 'needdev' }, 409);
-    const r = await memScratch(env, mc, user, ip, sdev);
+    /* الجهاز الموقّع: لو العميل لسه نسخة قديمة (كاش) بنصدر واحد للسيرفر ونكمّل عادي — مفيش قفل ولا تعطيل */
+    let sdev = await memDevId(env, request, user);
+    if (!sdev) { try { sdev = await memDevMint(env, user); } catch (e) { sdev = ''; } }
+    const r = await memScratch(env, mc, user, ip, sdev, devOf(request));
     if (r.error === 'pending') return json({ error: 'لسه في كارت مفتوح — دوس على البصمة وولّع المصباح الأول', blocked: 'pending', id: r.id }, 409);
     if (r.error === 'wait') { const left = Math.max(0, r.nextAt - Date.now()); return json({ error: 'استنى — الكارت الجاي بعد ' + memDur(left), blocked: 'wait', nextAt: r.nextAt, left }, 429); }
     if (r.error === 'other') return json({ error: 'خربشت بحساب تاني خلال آخر ' + memDur(mc.hours * 3600000) + '، متحاولش تغش!', blocked: 'other', nextAt: r.nextAt }, 409);
@@ -4509,8 +4512,6 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     if (!mc.on && user.role !== 'admin') return fail('مش موجود', 404);
     if (await tooMany(env, 'meml:' + user.id, 180, 3600000) || await tooMany(env, 'memlip:' + ip, 400, 3600000)) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
     await noteAttempt(env, 'meml:' + user.id);
-    const sdev2 = await memDevId(env, request, user);
-    if (!sdev2) return json({ error: 'لحظة واحدة — بنجهّز جهازك', blocked: 'needdev' }, 409);
     const b = await body(request, 400), id = Math.floor(+b.id || 0);
     const r = await memLight(env, user, id);
     if (r.error === 'early') return json({ error: 'لسه — استمر ضاغط على البصمة ٣ ثواني', blocked: 'early', wait: r.wait }, 409);
