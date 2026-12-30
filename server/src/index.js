@@ -99,6 +99,7 @@ async function authUser(env, request) {
 }
 const linksOf = (v) => { let o = {}; try { o = typeof v === 'string' ? JSON.parse(v || '{}') : (v || {}); } catch (e) {} const out = {}; for (const k of ['facebook', 'wattpad', 'youtube']) out[k] = (typeof o[k] === 'string') ? cleanUrl(o[k]) : ''; return out; };
 const FOREVER = 32503680000000;
+const BACKUP_TABLES = ['users', 'novels', 'chapters', 'follows', 'reads', 'purchases', 'orders', 'grants', 'withdrawals', 'payments'];
 const ownerId = async (env) => { const a = await env.DB.prepare("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").first(); return a ? a.id : 0; };
 const withOwner = async (env, o) => { o.owner = o.role === 'admin' && (await ownerId(env)) === o.id; return o; };
 const isPremium = (u) => !!u && (u.role === 'admin' || (u.premium_until || 0) > Date.now());
@@ -3148,7 +3149,10 @@ async function walAward(env, uid, kind, ref) { // مصدر النقاط الوح
   if ((got && got.n) >= wc.perDay) return 0;
   const amt = Math.round((kind === 'vote' ? wc.vote : wc.comment) * (await walMult(env, uid)) * 100) / 100;
   if (!(amt > 0)) return 0;
-  const r = await env.DB.prepare('INSERT OR IGNORE INTO wal_log (uid,day,kind,ref,amt,ts) VALUES (?,?,?,?,?,?)').bind(uid, day, kind, String(ref), amt, Date.now()).run();
+  const capSql = (kind === 'vote' || kind === 'comment') ? " WHERE (SELECT COUNT(*) FROM wal_log WHERE uid=? AND day=? AND kind IN ('vote','comment')) < ?" : '';
+  const r = capSql
+    ? await env.DB.prepare('INSERT OR IGNORE INTO wal_log (uid,day,kind,ref,amt,ts) SELECT ?,?,?,?,?,?' + capSql).bind(uid, day, kind, String(ref), amt, Date.now(), uid, day, wc.perDay).run()
+    : await env.DB.prepare('INSERT OR IGNORE INTO wal_log (uid,day,kind,ref,amt,ts) VALUES (?,?,?,?,?,?)').bind(uid, day, kind, String(ref), amt, Date.now()).run();
   if (r && r.meta && r.meta.changes) { await env.DB.prepare('UPDATE users SET wallet=ROUND(wallet+?,2) WHERE id=?').bind(amt, uid).run(); return amt; }
   return 0;
 }
@@ -3697,7 +3701,9 @@ async function memScratch(env, c, me, ip, dev, rawdev) {
     if (row) return { error: 'other', nextAt: row.ts + cd };
   }
   const type = memPick(c), pts = MEM_META[type].pts;
-  const r = await env.DB.prepare('INSERT INTO mem_cards (uid,ip,dev,type,pts,week,ts,lit,lit_ts) VALUES (?,?,?,?,?,?,?,0,0)').bind(me.id, ip, dev, type, pts, wk.key, now).run();
+  /* الإدخال مشروط: لو طلبين جُم مع بعض، واحد بس بيعدّي (مفيش أكتر من كارت في نفس الفترة) */
+  const r = await env.DB.prepare('INSERT INTO mem_cards (uid,ip,dev,type,pts,week,ts,lit,lit_ts) SELECT ?,?,?,?,?,?,?,0,0 WHERE NOT EXISTS (SELECT 1 FROM mem_cards WHERE uid=? AND (lit=0 OR ts>?))').bind(me.id, ip, dev, type, pts, wk.key, now, me.id, now - cd).run();
+  if (!(r && r.meta && r.meta.changes)) return { error: 'wait', nextAt: now + 3000 };
   return { ok: true, card: { id: r.meta.last_row_id, type, pts, week: wk.key, ts: now } };
 }
 /* الـ٣ ثواني بتتحقق على السيرفر — مش في الواجهة بس */
@@ -3842,7 +3848,7 @@ async function route(request, env) {
     const u = await env.DB.prepare('SELECT id,email FROM users WHERE email=?').bind(email).first();
     if (!u) { await hashPassword('noop-missing'); await new Promise((r) => setTimeout(r, 250)); return neutral(); }
     const temp = genTempPass(), exp = Date.now() + TEMP_MS;
-    await env.DB.prepare('UPDATE users SET pw_temp=?,pw_temp_exp=?,pw_must=1 WHERE id=?').bind(await hashPassword(temp), exp, u.id).run();
+    await env.DB.prepare('UPDATE users SET pw_temp=?,pw_temp_exp=? WHERE id=?').bind(await hashPassword(temp), exp, u.id).run();
     await env.DB.prepare('DELETE FROM pw_resets WHERE uid=? AND sent=0').bind(u.id).run();
     await env.DB.prepare('INSERT INTO pw_resets (uid,email,temp,exp,ip,ua,created_ts) VALUES (?,?,?,?,?,?,?)')
       .bind(u.id, u.email, temp, exp, ip, str(request.headers.get('User-Agent'), 200), Date.now()).run();
@@ -3858,6 +3864,7 @@ async function route(request, env) {
     if (u && !okPw && u.pw_temp && (u.pw_temp_exp || 0) > Date.now() && (await checkPassword(String(b.password || ''), u.pw_temp))) { okPw = true; tempOk = true; }
     if (!u || !okPw) { await noteAttempt(env, key); return fail('الإيميل أو الباسورد غلط', 401); }
     if (!(await devEnter(env, u, devOf(request)))) return fail(devBlockMsg(u), 403);
+    if (tempOk) { try { await env.DB.prepare('UPDATE users SET pw_must=1 WHERE id=?').bind(u.id).run(); } catch (e) {} } // الإجبار على تغيير الباسورد بيبدأ لما المؤقت يتستخدم فعلًا (مش بمجرد الطلب)
     return json({ token: await makeToken(env, u.id), user: await withOwner(env, userOut(u)), mustChange: tempOk || (!!u.pw_must && (u.pw_temp_exp || 0) > Date.now()) });
   }
 
@@ -4881,6 +4888,8 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     if (!target || target === user.id) return json({ ok: true, skipped: true });
     if (kind === 'rating') { // كل تصويت لفصل = 0.1 نقطة للكاتب (مرة واحدة لكل قارئ لكل فصل)
       const ch = Number.isInteger(+b.chapter) ? Math.max(-1, Math.min(9999, +b.chapter)) : -1;
+      const dayN = ((await env.DB.prepare('SELECT COUNT(*) AS n FROM pts_votes WHERE voter=? AND ts>?').bind(user.id, Date.now() - 86400000).first()) || {}).n || 0;
+      if (dayN >= 60) return json({ ok: true, skipped: true }); // سقف يومي للأصوات اللي بتدّي نقاط
       const ins = await env.DB.prepare('INSERT OR IGNORE INTO pts_votes (voter,nid,ch,ts) VALUES (?,?,?,?)').bind(user.id, ref, ch, Date.now()).run();
       if (ins && ins.meta && ins.meta.changes) {
         try { await trendBump(env, ref, 'v', 1); } catch (e) {}
@@ -5442,25 +5451,31 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       return json({ ok: true });
     }
     if (path === '/api/admin/backup' && m === 'GET') {
-      const all = async (t) => (await env.DB.prepare('SELECT * FROM ' + t).all()).results;
-      return json({ app: 'radpad', version: 3, createdAt: Date.now(), users: await all('users'), novels: await all('novels'), chapters: await all('chapters'), follows: await all('follows'), reads: await all('reads') });
+      const all = async (t) => { try { return (await env.DB.prepare('SELECT * FROM ' + t).all()).results; } catch (e) { return []; } };
+      const out = { app: 'radpad', version: 4, createdAt: Date.now() };
+      for (const t of BACKUP_TABLES) out[t] = await all(t);
+      return json(out);
     }
     if (path === '/api/admin/restore' && m === 'POST') {
       const b = await body(request, 40000000);
       if (!b || b.app !== 'radpad' || !Array.isArray(b.users) || !Array.isArray(b.novels) || !Array.isArray(b.chapters)) return fail('ملف النسخة الاحتياطية غير صحيح');
-      const cols = {
-        users: ['id', 'email', 'name', 'pass_hash', 'role', 'created_at', 'premium_until', 'avatar', 'bio', 'links'],
-        novels: ['id', 'user_id', 'status', 'is_live', 'hidden', 'reject_reason', 'created_at', 'updated_at', 'published_at', 'd_title', 'd_author', 'd_genre', 'd_tags', 'd_synopsis', 'd_cover', 'd_extra', 'l_title', 'l_author', 'l_genre', 'l_tags', 'l_synopsis', 'l_cover', 'l_extra'],
-        chapters: ['novel_id', 'ver', 'idx', 'title', 'content', 'locked'],
-        follows: ['follower_id', 'author_id', 'ts'],
-        reads: ['k', 'n']
-      };
-      const dflt = { d_extra: '{}', l_extra: '{}', locked: 0, hidden: 0, premium_until: 0, avatar: '', bio: '', links: '{}', ts: 0, n: 0 };
       const stmts = [];
-      for (const t of ['users', 'novels', 'chapters', 'follows', 'reads']) {
-        if (!Array.isArray(b[t])) continue;
-        const c = cols[t], q = `INSERT OR REPLACE INTO ${t} (${c.join(',')}) VALUES (${c.map(() => '?').join(',')})`;
-        for (const row of b[t]) stmts.push(env.DB.prepare(q).bind(...c.map((k) => (row[k] === undefined || row[k] === null ? (k in dflt ? dflt[k] : null) : row[k]))));
+      for (const t of BACKUP_TABLES) {
+        if (!Array.isArray(b[t]) || !b[t].length) continue;
+        let real = [];
+        try { real = ((await env.DB.prepare('PRAGMA table_info(' + t + ')').all()).results || []).map((c) => c.name); } catch (e) {}
+        if (!real.length) continue;
+        for (const row of b[t]) {
+          const c = real.filter((k) => row[k] !== undefined);
+          if (!c.length) continue;
+          const vals = c.map((k) => (row[k] === null ? null : row[k]));
+          let q;
+          if (t === 'users' && c.includes('id')) { // upsert: بيحافظ على الأعمدة اللي مش في النسخة (محفظة، نقاط...) بدل ما يمسح الصف
+            const upd = c.filter((k) => k !== 'id');
+            q = `INSERT INTO users (${c.join(',')}) VALUES (${c.map(() => '?').join(',')})` + (upd.length ? ` ON CONFLICT(id) DO UPDATE SET ${upd.map((k) => k + '=excluded.' + k).join(',')}` : ' ON CONFLICT(id) DO NOTHING');
+          } else q = `INSERT OR REPLACE INTO ${t} (${c.join(',')}) VALUES (${c.map(() => '?').join(',')})`;
+          stmts.push(env.DB.prepare(q).bind(...vals));
+        }
       }
       for (let i = 0; i < stmts.length; i += 40) await env.DB.batch(stmts.slice(i, i + 40));
       await bumpNvVer(env);
@@ -5969,8 +5984,9 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       if (!o) return fail('الطلب مش موجود', 404);
       if (o.status !== 'pending') return fail('الطلب ده اتراجع قبل كده');
       if (g[2] === 'approve') {
-        await env.DB.batch([env.DB.prepare("UPDATE orders SET status='approved',decided_at=? WHERE id=? AND status='pending'").bind(Date.now(), o.id),
-          env.DB.prepare('INSERT OR IGNORE INTO purchases (user_id,nid,ts) VALUES (?,?,?)').bind(o.user_id, o.nid, Date.now())]);
+        const claim = await env.DB.prepare("UPDATE orders SET status='approved',decided_at=? WHERE id=? AND status='pending'").bind(Date.now(), o.id).run();
+        if (!(claim && claim.meta && claim.meta.changes)) return fail('الطلب ده اتراجع قبل كده');
+        await env.DB.prepare('INSERT OR IGNORE INTO purchases (user_id,nid,ts) VALUES (?,?,?)').bind(o.user_id, o.nid, Date.now()).run();
         await notifyUser(env, o.user_id, '✅ الرواية اتفتحت ليك', 'تم تأكيد شرائك لرواية «' + o.ntitle + '». تقدر تقراها وتحمّل الـ PDF بتاعها دلوقتي.');
         if (o.author_id) await notifyUser(env, o.author_id, '💰 اتباعت نسخة من روايتك', 'اتباعت نسخة من «' + o.ntitle + '». نصيبك ' + o.share + ' جنيه (بعد نسبة الموقع ' + (COMMISSION * 100) + '%).', 'ord');
         return json({ ok: true });
@@ -6005,10 +6021,11 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       if (g[2] === 'approve') {
         const u = await env.DB.prepare('SELECT id,premium_until FROM users WHERE id=?').bind(p.user_id).first();
         if (!u) return fail('المستخدم مش موجود', 404);
-        const until = Math.max(Date.now(), u.premium_until || 0) + p.months * 30 * 86400000;
-        await env.DB.batch([
-          env.DB.prepare("UPDATE payments SET status='approved',decided_at=? WHERE id=? AND status='pending'").bind(Date.now(), p.id),
-          env.DB.prepare('UPDATE users SET premium_until=? WHERE id=?').bind(until, u.id)]);
+        const claim = await env.DB.prepare("UPDATE payments SET status='approved',decided_at=? WHERE id=? AND status='pending'").bind(Date.now(), p.id).run();
+        if (!(claim && claim.meta && claim.meta.changes)) return fail('الطلب ده اتراجع قبل كده');
+        const u2 = await env.DB.prepare('SELECT premium_until FROM users WHERE id=?').bind(u.id).first();
+        const until = Math.max(Date.now(), (u2 && u2.premium_until) || 0) + p.months * 30 * 86400000;
+        await env.DB.prepare('UPDATE users SET premium_until=? WHERE id=?').bind(until, u.id).run();
         const text = 'تم تفعيل اشتراك Premium (' + p.plan_name + ') على حسابك. استمتع بالاستماع للروايات بصوت مصري 👑';
         try { await env.DB.prepare('INSERT INTO notes (uid,kind,novel_ref,who,title,text,ts) VALUES (?,?,?,?,?,?,?)').bind(u.id, 'payment', 'pay', 'RadPad', '👑 اشتراكك اتفعّل', text, Date.now()).run(); if (env.FCM_SA) await sendPush(env, '👑 اشتراكك اتفعّل', text, '', 'u_' + u.id); } catch (e) {}
         return json({ ok: true, premiumUntil: until });

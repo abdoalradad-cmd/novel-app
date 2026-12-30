@@ -8,6 +8,10 @@ on:
       - 'server/**'
       - '.github/workflows/deploy-server.yml'
       - '.github/workflows/build-apk.yml'
+      - '.github/workflows/compress-audio.yml'
+      - '.github/workflows/2-0-swap-server.yml'
+      - 'README.md'
+      - 'site-addon/**'
 
 jobs:
   build:
@@ -131,10 +135,9 @@ jobs:
           path: out/*.apk
 
       - name: Publish direct download (Releases, no zip)
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           V=$(tr -d '[:space:]' < APP_VERSION)
           F=$(ls out/RadPad-v*.apk | head -1)
-          gh release create "build-${{ github.run_number }}" "$F" out/RadPad.apk --target "${{ github.sha }}" --title "RadPad v${V} (build ${{ github.run_number }})" --notes "حمّل ملف الـ APK مباشرة وثبّته." --latest
+          gh release create "build-${{ github.run_number }}" "$F" out/RadPad.apk --target "${{ github.sha }}" --title "RadPad v${V} (build ${{ github.run_number }})" --notes "حمّل ملف الـ APK مباشرة وثبّته." --latest || gh release upload "build-${{ github.run_number }}" "$F" out/RadPad.apk --clobber

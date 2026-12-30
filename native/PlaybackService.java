@@ -83,8 +83,7 @@ public class PlaybackService extends Service {
         f.addAction(A_PREV);
         f.addAction(A_NEXT);
         f.addAction(A_STOP);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(receiver, f);
+        androidx.core.content.ContextCompat.registerReceiver(this, receiver, f, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED);
         try {
             session = new MediaSession(this, "RadPad");
             session.setCallback(new MediaSession.Callback() {
@@ -127,7 +126,9 @@ public class PlaybackService extends Service {
             if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
             else startForeground(NOTIF_ID, n);
         } catch (Throwable e) {
-            // لو النظام رفض الخدمة الأمامية منكسرش التطبيق
+            // لو النظام رفض الخدمة الأمامية: نقفل الخدمة بدل ما تفضل من غير إشعار وتكسر التطبيق بعد ثواني
+            try { stopSelf(); } catch (Throwable x) { }
+            return START_NOT_STICKY;
         }
         updateSession();
         updateWake();

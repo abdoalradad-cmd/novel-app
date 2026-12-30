@@ -142,15 +142,30 @@ public class MainActivity extends BridgeActivity {
         } catch (Throwable t) { }
     }
 
+    private ConnectivityManager.NetworkCallback netCb;
+
+    @Override
+    public void onDestroy() {
+        try {
+            if (netCb != null) {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(netCb);
+                netCb = null;
+            }
+        } catch (Throwable t) { }
+        super.onDestroy();
+    }
+
     private void watchNetwork() {
         try {
             if (Build.VERSION.SDK_INT < 24) return;
             ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
             if (cm == null) return;
-            cm.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
+            netCb = new ConnectivityManager.NetworkCallback() {
                 @Override public void onAvailable(Network network) { applyCacheMode(true); }
                 @Override public void onLost(Network network) { applyCacheMode(false); }
-            });
+            };
+            cm.registerDefaultNetworkCallback(netCb);
         } catch (Throwable t) { }
     }
 

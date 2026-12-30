@@ -3,21 +3,40 @@ on:
   push:
     paths:
       - 'server/src/*-index.js'
-      - '.github/workflows/0-swap-server.yml'
+      - '.github/workflows/2-0-swap-server.yml'
 permissions:
   contents: write
+  actions: write
 jobs:
   swap:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: move build into place
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: pick newest upload, check syntax, move into place
+        id: pick
         run: |
           set -e
           shopt -s nullglob
-          for f in server/src/*-index.js; do mv -f "$f" server/src/index.js; done
+          best=""; bt=0
+          for f in server/src/*-index.js; do t=$(git log -1 --format=%ct -- "$f"); if [ "$t" -ge "$bt" ]; then best="$f"; bt=$t; fi; done
+          if [ -z "$best" ]; then echo "changed=0" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "فحص $best"
+          node --check "$best"
+          for f in server/src/*-index.js; do if [ "$f" = "$best" ]; then mv -f "$f" server/src/index.js; else git rm -qf "$f"; fi; done
           git config user.name radpad-bot
           git config user.email radpad-bot@users.noreply.github.com
           git add -A
-          git commit -m "deploy server index" || true
+          if git diff --cached --quiet; then echo "changed=0" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git commit -m "deploy server index"
           git push
+          echo "changed=1" >> "$GITHUB_OUTPUT"
+      - name: deploy the Worker (push by GITHUB_TOKEN does not trigger deploy-server)
+        if: steps.pick.outputs.changed == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run deploy-server.yml --ref main
