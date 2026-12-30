@@ -9,7 +9,7 @@ let jwtKeyCache = null;
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS',
-  'Access-Control-Allow-Headers': 'Authorization,Content-Type,X-Unlock,X-Device',
+  'Access-Control-Allow-Headers': 'Authorization,Content-Type,X-Unlock,X-Device,X-Dev-Sig',
   'Access-Control-Max-Age': '86400'
 };
 function json(data, status = 200, extra = {}) {
@@ -92,6 +92,7 @@ async function authUser(env, request) {
   const h = request.headers.get('Authorization') || '';
   const m = /^Bearer (.+)$/.exec(h); if (!m) return null;
   const p = await readToken(env, m[1]); if (!p) return null;
+  if (Object.keys(p).some((k) => k !== 'uid' && k !== 'exp')) return null; // توكنات الاستماع/التحميل مش توكن دخول
   const u = await env.DB.prepare('SELECT id,email,name,role,premium_until,avatar,bio,links,pw_must,pw_temp_exp FROM users WHERE id=?').bind(p.uid).first();
   if (u && !(await devEnter(env, u, devOf(request)))) { devMsgs.set(request, devBlockMsg(u)); return null; }
   return u;
@@ -3300,7 +3301,7 @@ export default {
       }
       return res;
     }
-    catch (e) { return fail(e && e.message ? e.message : 'خطأ غير متوقع', e && e.status ? e.status : 400); }
+    catch (e) { const em = e && e.message ? String(e.message) : ''; if (/D1_|SQLITE|no such (table|column)|constraint failed|syntax error/i.test(em)) { try { console.error('db error', em); } catch (x) {} return fail('خطأ في الخادم، حاول تاني', 500); } return fail(em || 'خطأ غير متوقع', e && e.status ? e.status : 400); }
   },
   // كل دقيقة: يكمّل تحويل الفصول في الطابور (بحد يومي)
   async scheduled(event, env, ctx) {
@@ -6263,6 +6264,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
         ['DELETE FROM ch_alerts WHERE uid=?', tid],
         ['DELETE FROM withdrawals WHERE uid=?', tid],
         ['DELETE FROM payments WHERE user_id=?', tid],
+        ['DELETE FROM oauth_ids WHERE uid=?', tid],
         ['DELETE FROM users WHERE id=?', tid]
       ];
       const done = [];
@@ -6281,8 +6283,9 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       return json({ ok: true, role });
     }
     if ((g = /^\/api\/admin\/users\/(\d+)\/reset$/.exec(path)) && m === 'POST') {
-      const u = await env.DB.prepare('SELECT id,email FROM users WHERE id=?').bind(+g[1]).first();
+      const u = await env.DB.prepare('SELECT id,email,role FROM users WHERE id=?').bind(+g[1]).first();
       if (!u) return fail('المستخدم غير موجود', 404);
+      { const own = await env.DB.prepare("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1").first(); const me = await authUser(env, request); if (own && u.id === own.id && (!me || me.id !== own.id)) return fail('ده الأدمن الأساسي، مينفعش حد غيره يغيّر باسورده', 403); }
       const alphabet = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
       const rnd = crypto.getRandomValues(new Uint8Array(10));
       const temp = Array.from(rnd, (x) => alphabet[x % alphabet.length]).join('');
