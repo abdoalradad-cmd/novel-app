@@ -3356,7 +3356,7 @@ function wheelLettersOf(title) { // حروف البكرة = الحروف الم�
   return out;
 }
 function whSig(s) { let h = 0; s = String(s || ''); for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return (h >>> 0).toString(36); }
-async function wheelConf(env) {
+async function wheelConf(env, pub) {
   const w = (await getSetting(env, 'wheel')) || {};
   const c = { ...WHEEL_DEF, ...w };
   c.title = str(c.title, 80).trim() || WHEEL_DEF.title;
@@ -3368,6 +3368,12 @@ async function wheelConf(env) {
   c.letters = wheelLettersOf(c.title);
   c.boxes = wheelBoxesOf(c.title);
   c.ready = !!(c.profileUrl && c.pageUrl && c.postUrl);
+  if (pub && c.on) { /* العرض للناس: مربوطة بزرار «افتح مسابقة الحروف» في تعديل الرواية. لو اتشال (0) تختفي، والبيانات والحروف والتقدم كلها بتفضل محفوظة */
+    try {
+      const nid = await wheelNovelId(env, c);
+      if (nid) { const r = await env.DB.prepare('SELECT d_extra,l_extra FROM novels WHERE id=?').bind(nid).first(); const off = (raw) => { const j = parseJson(raw); return j && j.contestOn !== undefined && !j.contestOn; }; if (r && (off(r.d_extra) || off(r.l_extra))) c.on = false; }
+    } catch (e) {}
+  }
   return c;
 }
 async function wheelNovelId(env, c) {
@@ -3397,7 +3403,7 @@ async function wheelTryWin(env, c, uid, name, avatar) {
   } catch (e) { return 0; }
 }
 async function wheelState(env, me, ip, dev) {
-  const c = await wheelConf(env), wins = await wheelWinners(env), now = Date.now();
+  const c = await wheelConf(env, true), wins = await wheelWinners(env), now = Date.now();
   const out = { on: !!c.on, novel: await wheelNovelId(env, c), title: c.title, letters: c.boxes.map((ch, i) => ({ i, ch, got: false })), wheel: c.letters,
     winners: wins.map((w) => ({ rank: w.rank, name: w.name, avatar: w.avatar, ts: w.ts })), maxWinners: c.maxWinners, stopped: wins.length >= c.maxWinners, chance: c.chance, hours: c.hours, ready: c.ready,
     links: { profile: c.profileUrl || '', page: c.pageUrl || '', post: c.postUrl || '' }, me: null };
@@ -3471,7 +3477,9 @@ async function novelWheelConf(env, nid) {
   const x = extraOf(row.is_live ? row.l_extra : row.d_extra);
   const fullTitle = String((row.is_live ? row.l_title : row.d_title) || row.l_title || row.d_title || '');
   const title = String(x.contestName || '').trim() || fullTitle.split(':')[0].trim();
-  return { nid: 'u' + row.id, on: !!x.contestOn, title,
+  let onNow = !!x.contestOn;
+  if (onNow) { try { const gc = await wheelConf(env); if (gc.on && (await wheelNovelId(env, gc)) === row.id) onNow = false; } catch (e) {} } /* الرواية دي ليها مسابقة البكرة العامة، فمنعًا للتكرار مسابقة الرواية العادية متظهرش عليها */
+  return { nid: 'u' + row.id, on: onNow, title,
     links: { profile: String(x.contestProfile || ''), post: String(x.contestPost || ''), page: String(x.contestPage || '') },
     maxWinners: Math.min(10, Math.max(1, Math.floor(+x.contestMax || 2))),
     chance: Math.min(100, Math.max(1, Math.floor(+x.contestChance || 25))),
@@ -3958,7 +3966,7 @@ async function route(request, env) {
     const byNovel = {};
     const chapLocked = {};
     chs.forEach((c) => { (byNovel[c.novel_id] = byNovel[c.novel_id] || []).push({ title: c.title, locked: !!c.locked }); if (c.locked) chapLocked[c.novel_id] = true; });
-    const _wc = await wheelConf(env), _wid = _wc.on ? await wheelNovelId(env, _wc) : 0;
+    const _wc = await wheelConf(env, true), _wid = _wc.on ? await wheelNovelId(env, _wc) : 0;
     const payload = { novels: results.map((r) => {
       const x = extraOf(r.l_extra);
       return { id: r.id, siteId: x.siteId || '', title: r.l_title, subtitle: x.subtitle, author: r.l_author || r.owner, genre: r.l_genre, tags: parseTags(r.l_tags),
@@ -4445,7 +4453,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
   if (user.pw_must && (user.pw_temp_exp || 0) > Date.now() && path !== '/api/password' && path !== '/api/me' && path !== '/api/logout') return fail('لازم تغيّر الباسورد المؤقت الأول', 403);
   /* ---------- مسابقة البكرة: شروط + لف ---------- */
   if (path === '/api/wheel/gate' && m === 'POST') {
-    const c = await wheelConf(env), b = await body(request, 400), k = String(b.k || '').trim();
+    const c = await wheelConf(env, true), b = await body(request, 400), k = String(b.k || '').trim();
     const map = { profile: c.profileUrl, page: c.pageUrl, post: c.postUrl };
     if (!map[k]) return fail('ده مش من شروط المسابقة', 400);
     await env.DB.prepare('INSERT INTO wheel_gate (uid,k,sig,ts) VALUES (?,?,?,?) ON CONFLICT(uid,k) DO UPDATE SET sig=excluded.sig, ts=excluded.ts').bind(user.id, k, whSig(map[k]), Date.now()).run();
@@ -4454,7 +4462,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
   }
   if (path === '/api/wheel/spin' && m === 'POST') {
     if (await tooMany(env, 'whs:' + ip, 60, 3600000)) return fail('محاولات كتير، استنى شوية وجرّب تاني', 429);
-    const c = await wheelConf(env), b = await body(request, 800), tk = str(b.ticket, 80).trim(), now = Date.now();
+    const c = await wheelConf(env, true), b = await body(request, 800), tk = str(b.ticket, 80).trim(), now = Date.now();
     if (!c.on) return fail('المسابقة مش شغالة دلوقتي', 403);
     const wins0 = await wheelWinners(env);
     if (wins0.length >= c.maxWinners) return fail('المسابقة خلصت — كسب ' + c.maxWinners + ' خلاص', 409);
