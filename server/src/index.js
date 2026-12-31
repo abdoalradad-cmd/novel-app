@@ -3464,7 +3464,7 @@ async function wheelState(env, me, ip, dev) {
   }
   const gateOk = !!(gate.profile === 'ok' && gate.page === 'ok' && gate.post === 'ok');
   out.me = { id: me.id, name: me.name, have: filled.size, need: c.boxes.length, gate, gateOk, blocked, nextAt, left: Math.max(0, nextAt - now), ticket,
-    full: filled.size >= c.boxes.length, ready: c.ready };
+    full: filled.size >= c.boxes.length, ready: c.ready, won: ((wins.find((w) => w.uid === me.id) || {}).rank) || 0 };
   return out;
 }
 
