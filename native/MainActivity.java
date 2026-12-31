@@ -44,6 +44,7 @@ public class MainActivity extends BridgeActivity {
             + "if(window.__appBridgeLoaded)return;"
             + "var U='" + BRIDGE_URL + "',K='__app_bridge_src_v1',code=null;"
             + "try{code=localStorage.getItem(K);}catch(e){}"
+            + "if(!code&&window.__RP_BRIDGE_FALLBACK__)code=window.__RP_BRIDGE_FALLBACK__;"
             + "if(!code){try{var x=new XMLHttpRequest();x.open('GET',U+'?t='+Date.now(),false);x.send(null);"
             + "if(x.status===200&&x.responseText.length>1000){code=x.responseText;"
             + "try{localStorage.setItem(K,code);}catch(e){}}}catch(e){}}"
@@ -52,6 +53,20 @@ public class MainActivity extends BridgeActivity {
             + "f.send(null);}catch(e){}}"
             + "if(code){window.__appBridgeLoaded=true;(0,eval)(code);}"
             + "}catch(e){}})();";
+
+    // نسخة من android-bridge.js مدمجة جوه التطبيق نفسه (بتتحط وقت البناء). بتمنع الـ XHR المتزامن اللي كان بيجمّد الصفحة لو النسخة المحفوظة ضاعت.
+    private String buildLoader() {
+        try {
+            java.io.InputStream in = getAssets().open("android-bridge.js");
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192]; int n;
+            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            in.close();
+            String src = bo.toString("UTF-8");
+            if (src.length() > 1000) return "window.__RP_BRIDGE_FALLBACK__=" + org.json.JSONObject.quote(src) + ";" + LOADER;
+        } catch (Throwable t) { }
+        return LOADER;
+    }
 
     // إشعارات الموبايل: قناة + إذن أندرويد 13 + الاشتراك في موضوع "all" (لو ملف Firebase مش موجود بيتجاهل بهدوء)
     private void initPush() {
@@ -232,7 +247,7 @@ public class MainActivity extends BridgeActivity {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 Set<String> origins = new HashSet<String>();
                 origins.add(SITE_ORIGIN);
-                WebViewCompat.addDocumentStartJavaScript(wv, LOADER, origins);
+                WebViewCompat.addDocumentStartJavaScript(wv, buildLoader(), origins);
             }
         } catch (Exception e) {
             // لو فشل الحقن يبقى التطبيق شغال عادي (والموقع يقدر يحمّل الملف بنفسه)

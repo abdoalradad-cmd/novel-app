@@ -36,6 +36,12 @@ jobs:
       - name: Add Android platform
         run: npx cap add android
 
+      - name: Bundle android-bridge.js inside the app (no blocking download at first start)
+        run: |
+          mkdir -p android/app/src/main/assets
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/abdoalradad-cmd/novel_site/main/android-bridge.js" -o android/app/src/main/assets/android-bridge.js || echo "::warning::could not bundle bridge"
+          ls -la android/app/src/main/assets/ || true
+
       - name: Add native code (PDF printing + text-to-speech)
         run: |
           mkdir -p android/app/src/main/java/com/alradad/novels
