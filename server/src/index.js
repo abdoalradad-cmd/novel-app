@@ -139,7 +139,7 @@ async function trendCmtDel(env, row) {
 
 /* ---------- ترقية القاعدة تلقائيًا (للقواعد القديمة) ---------- */
 let migrated = false;
-const SCHEMA_V = 14; /* 14: تجميع نقاط المسابقة (mem_scores) ونتيجة الأسبوع (mem_weeks) */
+const SCHEMA_V = 15; /* 15: عمود pw_ver (إبطال التوكن بعد تغيير الباسورد) — 14: تجميع نقاط المسابقة (mem_scores) ونتيجة الأسبوع (mem_weeks) */
 async function ensureSchema(env) {
   if (migrated) return;
   try { const r = await env.DB.prepare("SELECT v FROM settings WHERE k='schema_v'").first(); if (r && r.v && JSON.parse(r.v).v === SCHEMA_V) { migrated = true; return; } } catch (e) {}
@@ -265,6 +265,11 @@ async function ensureSchema(env) {
   } catch (e) {}
   try {
     await env.DB.batch([
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS wheel_spins (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, ip TEXT NOT NULL DEFAULT '', dev TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT 'none', letter TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL)"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS wheel_tickets (t TEXT PRIMARY KEY, uid INTEGER NOT NULL, exp INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS wheel_winners (uid INTEGER PRIMARY KEY, rank INTEGER NOT NULL, name TEXT NOT NULL, avatar TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL)"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS wheel_gate (uid INTEGER NOT NULL, k TEXT NOT NULL, sig TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL, PRIMARY KEY (uid, k))"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS wheel_boxes (uid INTEGER NOT NULL, idx INTEGER NOT NULL, letter TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (uid, idx))"),
       env.DB.prepare('CREATE TABLE IF NOT EXISTS novel_wheel_boxes (nid TEXT NOT NULL, uid INTEGER NOT NULL, idx INTEGER NOT NULL, letter TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (nid, uid, idx))'),
       env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_nwheel_boxes_uid ON novel_wheel_boxes(uid, nid)'),
       env.DB.prepare('CREATE TABLE IF NOT EXISTS novel_wheel_spins (id INTEGER PRIMARY KEY AUTOINCREMENT, nid TEXT NOT NULL, uid INTEGER NOT NULL, ip TEXT NOT NULL DEFAULT \'\', dev TEXT NOT NULL DEFAULT \'\', result TEXT NOT NULL DEFAULT \'none\', letter TEXT NOT NULL DEFAULT \'\', ts INTEGER NOT NULL)'),
