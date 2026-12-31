@@ -227,6 +227,7 @@ public class MainActivity extends BridgeActivity {
         handleRefIntent(getIntent());
         try {
             WebView wv = getBridge().getWebView();
+            try { wv.setVerticalScrollBarEnabled(false); wv.setHorizontalScrollBarEnabled(false); wv.setScrollBarStyle(android.view.View.SCROLLBARS_INSIDE_OVERLAY); } catch (Throwable t) { }
             try { wv.addJavascriptInterface(new SecureBridge(), "RadPadSecure"); } catch (Throwable t) { }
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 Set<String> origins = new HashSet<String>();
