@@ -57,8 +57,9 @@ async function getKey(env) {
   jwtKeyCache = await crypto.subtle.importKey('raw', enc.encode(row.v), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
   return jwtKeyCache;
 }
-async function makeToken(env, uid) {
-  const body = b64u(enc.encode(JSON.stringify({ uid, exp: Date.now() + TOKEN_DAYS * 86400000 })));
+async function makeToken(env, uid, v) {
+  const pl = { uid, exp: Date.now() + TOKEN_DAYS * 86400000 }; if (v > 0) pl.v = v | 0;
+  const body = b64u(enc.encode(JSON.stringify(pl)));
   const sig = await crypto.subtle.sign('HMAC', await getKey(env), enc.encode(body));
   return `${body}.${b64u(sig)}`;
 }
@@ -92,8 +93,9 @@ async function authUser(env, request) {
   const h = request.headers.get('Authorization') || '';
   const m = /^Bearer (.+)$/.exec(h); if (!m) return null;
   const p = await readToken(env, m[1]); if (!p) return null;
-  if (Object.keys(p).some((k) => k !== 'uid' && k !== 'exp')) return null; // توكنات الاستماع/التحميل مش توكن دخول
-  const u = await env.DB.prepare('SELECT id,email,name,role,premium_until,avatar,bio,links,pw_must,pw_temp_exp FROM users WHERE id=?').bind(p.uid).first();
+  if (Object.keys(p).some((k) => k !== 'uid' && k !== 'exp' && k !== 'v')) return null; // توكنات الاستماع/التحميل مش توكن دخول
+  const u = await env.DB.prepare('SELECT id,email,name,role,premium_until,avatar,bio,links,pw_must,pw_temp_exp,pw_ver FROM users WHERE id=?').bind(p.uid).first();
+  if (u && (p.v || 0) !== (u.pw_ver || 0)) return null; // الباسورد اتغيّر بعد إصدار التوكن ده
   if (u && !(await devEnter(env, u, devOf(request)))) { devMsgs.set(request, devBlockMsg(u)); return null; }
   return u;
 }
@@ -224,7 +226,7 @@ async function ensureSchema(env) {
   for (const [c, d] of [['author_uid', 'INTEGER NOT NULL DEFAULT 0'], ['status', "TEXT NOT NULL DEFAULT 'ok'"]]) {
     try { await env.DB.prepare('SELECT ' + c + ' FROM news LIMIT 1').first(); } catch (e) { try { await env.DB.prepare('ALTER TABLE news ADD COLUMN ' + c + ' ' + d).run(); } catch (e2) {} }
   /* استعادة الباسورد: باسورد مؤقت على المستخدم + صفوف في انتظار الإرسال */
-  for (const [c, d] of [['pw_temp', "TEXT NOT NULL DEFAULT ''"], ['pw_temp_exp', 'INTEGER NOT NULL DEFAULT 0'], ['pw_must', 'INTEGER NOT NULL DEFAULT 0']]) {
+  for (const [c, d] of [['pw_temp', "TEXT NOT NULL DEFAULT ''"], ['pw_temp_exp', 'INTEGER NOT NULL DEFAULT 0'], ['pw_must', 'INTEGER NOT NULL DEFAULT 0'], ['pw_ver', 'INTEGER NOT NULL DEFAULT 0']]) {
     try { await env.DB.prepare('SELECT ' + c + ' FROM users LIMIT 1').first(); } catch (e) { try { await env.DB.prepare('ALTER TABLE users ADD COLUMN ' + c + ' ' + d).run(); } catch (e2) {} }
   }
   for (const q of ['CREATE TABLE IF NOT EXISTS pw_resets (id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, email TEXT NOT NULL DEFAULT \'\', temp TEXT NOT NULL DEFAULT \'\', exp INTEGER NOT NULL DEFAULT 0, ip TEXT NOT NULL DEFAULT \'\', ua TEXT NOT NULL DEFAULT \'\', created_ts INTEGER NOT NULL DEFAULT 0, sent INTEGER NOT NULL DEFAULT 0, sent_ts INTEGER NOT NULL DEFAULT 0)',
@@ -3773,7 +3775,8 @@ async function route(request, env) {
       if (o) {
         const h = new Headers(CORS);
         h.set('Content-Type', (o.httpMetadata && o.httpMetadata.contentType) || 'image/jpeg');
-        h.set('Cache-Control', 'public, max-age=31536000, immutable');
+        h.set('Cache-Control', key.indexOf('img/proofs/') === 0 ? 'private, max-age=3600' : 'public, max-age=31536000, immutable');
+        h.set('X-Content-Type-Options', 'nosniff'); h.set('X-Robots-Tag', 'noindex'); h.set('Content-Security-Policy', "default-src 'none'; sandbox");
         h.set('ETag', o.httpEtag);
         return new Response(m === 'HEAD' ? null : o.body, { status: 200, headers: h });
       }
@@ -3816,10 +3819,13 @@ async function route(request, env) {
     let uid = (await env.DB.prepare('SELECT uid FROM oauth_ids WHERE provider=? AND sub=?').bind(provider, v.sub).first() || {}).uid || 0, u = null;
     if (uid) u = await env.DB.prepare('SELECT id,email,name,role,premium_until,avatar,bio,links FROM users WHERE id=?').bind(uid).first();
     if (!u && v.email && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v.email)) { // لو الإيميل مسجّل قبل كده
-      const ex = await env.DB.prepare('SELECT id,email,name,role,premium_until,avatar,bio,links FROM users WHERE email=?').bind(v.email).first();
+      const ex = await env.DB.prepare('SELECT id,email,name,role,premium_until,avatar,bio,links,pw_ver FROM users WHERE email=?').bind(v.email).first();
       if (ex) {
         if (provider !== 'google' || !v.verified) return fail('الإيميل ده مسجّل عندنا بالباسورد. ادخل بيه عادي', 409);
-        u = ex; await env.DB.prepare('INSERT OR IGNORE INTO oauth_ids (provider,sub,uid,ts) VALUES (?,?,?,?)').bind(provider, v.sub, u.id, Date.now()).run();
+        u = ex;
+        { const rp = [...crypto.getRandomValues(new Uint8Array(24))].map((x) => x.toString(16).padStart(2, '0')).join(''); // ربط جوجل بحساب بباسورد: الباسورد القديم يتلغي (لو حد سجّل بإيميلك قبل كده)
+          await env.DB.prepare('UPDATE users SET pass_hash=?,pw_temp=\'\',pw_temp_exp=0,pw_must=0,pw_ver=pw_ver+1 WHERE id=?').bind(await hashPassword(rp), u.id).run(); u.pw_ver = (u.pw_ver || 0) + 1; }
+        await env.DB.prepare('INSERT OR IGNORE INTO oauth_ids (provider,sub,uid,ts) VALUES (?,?,?,?)').bind(provider, v.sub, u.id, Date.now()).run();
       }
     }
     if (!u) { // حساب جديد
@@ -3835,7 +3841,7 @@ async function route(request, env) {
       u = { id, email, name, role, premium_until: 0 };
     }
     if (!(await devEnter(env, u, dev))) return fail(devBlockMsg(u), 403);
-    return json({ token: await makeToken(env, u.id), user: await withOwner(env, userOut(u)) });
+    return json({ token: await makeToken(env, u.id, u.pw_ver), user: await withOwner(env, userOut(u)) });
   }
   if (path === '/api/auth/forgot' && m === 'POST') {
     /* طلب باسورد مؤقت: الرد واحد في كل الحالات — نفس الحالة ونفس الجسم ونفس التوقيت تقريبًا */
@@ -3859,13 +3865,13 @@ async function route(request, env) {
     const email = str(b.email, 120).trim().toLowerCase();
     const key = 'login:' + email + ':' + ip;
     if (await tooMany(env, key, 10, 900000)) return fail('محاولات كتير، استنى ربع ساعة وجرّب تاني', 429);
-    const u = await env.DB.prepare('SELECT id,email,name,role,pass_hash,premium_until,avatar,bio,links,pw_temp,pw_temp_exp,pw_must FROM users WHERE email=?').bind(email).first();
+    const u = await env.DB.prepare('SELECT id,email,name,role,pass_hash,premium_until,avatar,bio,links,pw_temp,pw_temp_exp,pw_must,pw_ver FROM users WHERE email=?').bind(email).first();
     let okPw = !!u && await checkPassword(String(b.password || ''), u.pass_hash), tempOk = false;
     if (u && !okPw && u.pw_temp && (u.pw_temp_exp || 0) > Date.now() && (await checkPassword(String(b.password || ''), u.pw_temp))) { okPw = true; tempOk = true; }
     if (!u || !okPw) { await noteAttempt(env, key); return fail('الإيميل أو الباسورد غلط', 401); }
     if (!(await devEnter(env, u, devOf(request)))) return fail(devBlockMsg(u), 403);
     if (tempOk) { try { await env.DB.prepare('UPDATE users SET pw_must=1 WHERE id=?').bind(u.id).run(); } catch (e) {} } // الإجبار على تغيير الباسورد بيبدأ لما المؤقت يتستخدم فعلًا (مش بمجرد الطلب)
-    return json({ token: await makeToken(env, u.id), user: await withOwner(env, userOut(u)), mustChange: tempOk || (!!u.pw_must && (u.pw_temp_exp || 0) > Date.now()) });
+    return json({ token: await makeToken(env, u.id, u.pw_ver), user: await withOwner(env, userOut(u)), mustChange: tempOk || (!!u.pw_must && (u.pw_temp_exp || 0) > Date.now()) });
   }
 
   /* ----- عام: الروايات المعتمدة ----- */
@@ -4624,6 +4630,8 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     const buf = await request.arrayBuffer();
     if (buf.byteLength < 200) return fail('الملف فاضي');
     if (buf.byteLength > 5000000) return fail('الصورة كبيرة — أقصى حجم 5 ميجا');
+    { const h = new Uint8Array(buf.slice(0, 12)), A = (...x) => x.every((v, i) => h[i] === v), ok = (ext === 'png' && A(0x89, 0x50, 0x4e, 0x47)) || ((ext === 'jpg' || ext === 'jpeg') && A(0xff, 0xd8, 0xff)) || (ext === 'gif' && A(0x47, 0x49, 0x46, 0x38)) || (ext === 'webp' && A(0x52, 0x49, 0x46, 0x46) && h[8] === 0x57 && h[9] === 0x45 && h[10] === 0x42 && h[11] === 0x50);
+      if (!ok && ext !== 'svg' && ext !== 'avif' && ext !== 'heic') return fail('الملف ده مش صورة صحيحة'); }
     const kind = str(url.searchParams.get('kind'), 20), kd = ['covers', 'avatars', 'proofs', 'news'].indexOf(kind) >= 0 ? kind : 'covers';
     const rnd = crypto.getRandomValues(new Uint8Array(8)); let hx = ''; for (let i = 0; i < rnd.length; i++) hx += rnd[i].toString(16).padStart(2, '0');
     const key = 'img/' + kd + '/' + (kd === 'avatars' ? 'u' + user.id + '-' : '') + Date.now().toString(36) + hx + '.' + ext;
@@ -4808,9 +4816,10 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
     if (!oldOk) return fail('الباسورد الحالي غلط', 401);
     const np = String(b.newPassword || '');
     if (np.length < 8 || np.length > 100) return fail('الباسورد الجديد لازم يكون 8 حروف أو أكتر');
-    await env.DB.prepare("UPDATE users SET pass_hash=?,pw_temp='',pw_temp_exp=0,pw_must=0 WHERE id=?").bind(await hashPassword(np), user.id).run();
+    await env.DB.prepare("UPDATE users SET pass_hash=?,pw_temp='',pw_temp_exp=0,pw_must=0,pw_ver=pw_ver+1 WHERE id=?").bind(await hashPassword(np), user.id).run();
+    const nv = await env.DB.prepare('SELECT pw_ver FROM users WHERE id=?').bind(user.id).first();
     await env.DB.prepare('UPDATE pw_resets SET sent=1,sent_ts=? WHERE uid=? AND sent=0').bind(Date.now(), user.id).run();
-    return json({ ok: true });
+    return json({ ok: true, token: await makeToken(env, user.id, nv && nv.pw_ver) });
   }
 
   if ((g = /^\/api\/follow\/(\d+)$/.exec(path)) && (m === 'POST' || m === 'DELETE')) {
@@ -5954,7 +5963,8 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
         const up = await env.DB.prepare("UPDATE withdrawals SET status=?,decided=? WHERE id=? AND status='pending'").bind(st, Date.now(), w.id).run();
         if (!(up && up.meta && up.meta.changes)) return fail('الطلب اتحسم قبل كده');
         if (st === 'approved') await notifyUser(env, w.uid, '✅ تم تأكيد طلب السحب', 'تم تأكيد عملية السحب (' + w.egp + ' جنيه) وسيصلك السحب قريبًا.', 'wd');
-        else await notifyUser(env, w.uid, '❌ تم رفض طلب السحب', 'تم رفض طلب السحب (' + w.egp + ' جنيه). لو فيه استفسار تواصل معنا.', 'wd');
+        else { try { await env.DB.prepare('UPDATE users SET wallet=COALESCE(wallet,0)+? WHERE id=?').bind(w.points, w.uid).run(); } catch (e) {} }
+        if (st !== 'approved') await notifyUser(env, w.uid, '❌ تم رفض طلب السحب', 'تم رفض طلب السحب (' + w.egp + ' جنيه) ورجّعنا النقاط لرصيدك. لو فيه استفسار تواصل معنا.', 'wd');
         return json({ ok: true, status: st });
       } }
     if (path === '/api/admin/streak' && m === 'GET') return json(await streakConf(env));
@@ -6306,7 +6316,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       const alphabet = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
       const rnd = crypto.getRandomValues(new Uint8Array(10));
       const temp = Array.from(rnd, (x) => alphabet[x % alphabet.length]).join('');
-      await env.DB.prepare('UPDATE users SET pass_hash=? WHERE id=?').bind(await hashPassword(temp), u.id).run();
+      await env.DB.prepare('UPDATE users SET pass_hash=?,pw_ver=pw_ver+1 WHERE id=?').bind(await hashPassword(temp), u.id).run();
       return json({ email: u.email, tempPassword: temp });
     }
     if ((g = /^\/api\/admin\/novels\/(\d+)\/live$/.exec(path)) && m === 'GET') {

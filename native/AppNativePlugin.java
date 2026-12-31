@@ -210,7 +210,7 @@ public class AppNativePlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         try { PlaybackService.sink = null; } catch (Throwable e) { }
-        try { getContext().stopService(new Intent(getContext(), PlaybackService.class)); } catch (Throwable e) { }
+        try { android.app.Activity act = getActivity(); if (act == null || act.isFinishing()) getContext().stopService(new Intent(getContext(), PlaybackService.class)); } catch (Throwable e) { }
         if (tts != null) {
             tts.stop();
             tts.shutdown();
