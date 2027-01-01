@@ -3734,8 +3734,10 @@ async function memState(env, c, me) {
     board: [], winners: [],
   };
   try {
-    const { results: top } = await env.DB.prepare('SELECT s.uid,u.name,u.avatar,ROUND(s.pts,2) AS p,s.n FROM mem_scores s LEFT JOIN users u ON u.id=s.uid WHERE s.week=? ORDER BY s.pts DESC, s.first_ts ASC LIMIT 10').bind(wk.key).all();
-    out.board = top.map((r, i) => ({ rank: i + 1, name: r.name || 'قارئ', avatar: r.avatar || '', pts: r.p, n: r.n }));
+    const { results: top } = await env.DB.prepare('SELECT s.uid,u.name,u.avatar,ROUND(s.pts,2) AS p,s.n FROM mem_scores s LEFT JOIN users u ON u.id=s.uid WHERE s.week=? ORDER BY s.pts DESC, s.first_ts ASC LIMIT 50').bind(wk.key).all();
+    out.board = top.map((r, i) => ({ rank: i + 1, name: r.name || 'قارئ', avatar: r.avatar || '', pts: r.p, n: r.n, me: r.uid === me.id }));
+    const tot = await env.DB.prepare('SELECT COUNT(*) AS n FROM mem_scores WHERE week=?').bind(wk.key).first();
+    out.boardTotal = (tot && tot.n) || out.board.length;
   } catch (e) {}
   try {
     const pw = c.timed ? (now >= c.endAt + MEM_GRACE_MS ? wk : null) : memPrevWeek(wk);
