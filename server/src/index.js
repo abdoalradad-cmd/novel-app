@@ -3324,6 +3324,7 @@ export default {
       try { await ttsNotifyTick(env); } catch (e) {}
       try { await engageTick(env); } catch (e) {}
       try { await releasesTick(env); } catch (e) {}
+      try { await wheelFinalTick(env); } catch (e) {}
       /* تنظيف جدول المحاولات مرة كل ساعة (بدل مسحه مع كل طلب) — بمفتاح منفصل عن صيانة الـ10 دقايق */
       try {
         const at = (await getSetting(env, 'att_t')) || {};
@@ -3386,6 +3387,33 @@ async function wheelWinners(env) {
   return results.map((r) => ({ rank: r.rank, uid: r.uid, name: r.name, avatar: r.avatar || '', ts: r.ts }));
 }
 /* الفوز: كل المربعات مليانة + شروط الفوز التلاتة متأكدة (القرار هنا على السيرفر) */
+/* إشعار لكل الناس: «فلان طلع مركز أول/تاني» — والضغط عليه يفتح المسابقة بشاشة التهنئة (ref بيتقرا في الموقع والتطبيق) */
+async function wheelBcast(env, title, text, ref) {
+  const now = Date.now();
+  await env.DB.prepare('INSERT INTO bcast (title,text,url,ts) VALUES (?,?,?,?)').bind(title, text, ref, now).run();
+  try { await env.DB.prepare('DELETE FROM bcast WHERE id NOT IN (SELECT id FROM bcast ORDER BY id DESC LIMIT 60)').run(); } catch (e) {}
+  if (env.FCM_SA) { try { await sendPush(env, title, text, '', 'all', ref); } catch (e) {} }
+}
+async function wheelBroadcast(env, c, rank, name) {
+  const book = '«' + (c.bookTitle || 'لم حشرتني أعمى') + '»';
+  const nm = String(name || '').slice(0, 60);
+  const done = (await getSetting(env, 'wheel_bc')) || {};
+  if (done['r' + rank]) return;
+  done['r' + rank] = Date.now();
+  await setSetting(env, 'wheel_bc', done);
+  await wheelBcast(env, '🎉 ألف مبروك لـ ' + nm, nm + ' طلع مركز ' + (rank === 1 ? 'أول' : 'تاني') + ' في مسابقة تجميع الحروف وكسب نسخة ورقية من رواية ' + book + ' — ألف مبروك 🏆', 'wheelwin' + (rank === 1 ? 1 : 2));
+  if (rank >= (c.maxWinners || 2)) { done.finalDue = Date.now() + 600000; await setSetting(env, 'wheel_bc', done); }
+}
+/* بعد ما الفايزين يكتملوا بـ 10 دقايق: إشعار تاني بالاسمين (بيشتغل من الكرون كل دقيقة) */
+async function wheelFinalTick(env) {
+  const st = (await getSetting(env, 'wheel_bc')) || {};
+  if (!st.finalDue || st.finalDone || Date.now() < st.finalDue) return;
+  st.finalDone = Date.now(); await setSetting(env, 'wheel_bc', st);
+  const wins = await wheelWinners(env);
+  if (wins.length < 2) return;
+  const names = wins.slice().sort((a, b) => a.rank - b.rank).map((w) => w.name).join(' و ');
+  await wheelBcast(env, '🏆 ألف مبروك للفايزين', 'ألف مبروك لـ ' + names + ' — كسبوا نسخة ورقية من رواية «لم حشرتني أعمى». لسه المسابقات ما خلصتش، استنّوا المسابقة الأكبر يوم 10/1 🔥', 'wheelfinal');
+}
 async function wheelTryWin(env, c, uid, name, avatar) {
   try {
     const cnt = await env.DB.prepare('SELECT COUNT(*) AS n FROM wheel_boxes WHERE uid=?').bind(uid).first();
@@ -3399,6 +3427,7 @@ async function wheelTryWin(env, c, uid, name, avatar) {
     const won = (rr && rr.rank) || 0;
     await notifyUser(env, uid, '🎉 مبروك! كسبت في مسابقة «' + c.title + '»', 'جمعت كل حروف العنوان وكملت شروط الفوز، وكنت رقم ' + won + ' في الفايزين. الإدارة هتتواصل معاك لتسليم الجايزة.', 'wheel');
     await notifyAdmins(env, 'مسابقة', '🏆 فايز جديد في مسابقة البكرة', name + ' جمع كل الحروف وكمل الشروط ووصل رقم ' + won + ' في الفايزين.', 'wheel');
+    try { await wheelBroadcast(env, c, won, name); } catch (e) {}
     return won;
   } catch (e) { return 0; }
 }
@@ -5332,7 +5361,7 @@ async function notifyNewReply(env, nid, ch, user, parentId, text) {
       if (what === 'spins' || what === 'all') done += uid ? await del('DELETE FROM wheel_spins WHERE uid=?', [uid]) : await del('DELETE FROM wheel_spins WHERE ts<?', [now + 1]);
       if (what === 'letters' || what === 'all') done += uid ? await del('DELETE FROM wheel_boxes WHERE uid=?', [uid]) : await del('DELETE FROM wheel_boxes WHERE ts<?', [now + 1]);
       if (what === 'letters' || what === 'all') done += uid ? await del('DELETE FROM wheel_letters WHERE uid=?', [uid]) : await del('DELETE FROM wheel_letters WHERE ts<?', [now + 1]);
-      if (what === 'winners' || what === 'all') done += await del('DELETE FROM wheel_winners', []);
+      if (what === 'winners' || what === 'all') { done += await del('DELETE FROM wheel_winners', []); try { await setSetting(env, 'wheel_bc', {}); } catch (e) {} }
       if (!done && what !== 'all') return fail('مفيش حاجة اتمسحت');
       return json({ ok: true, done, winners: await wheelWinners(env) });
     }
