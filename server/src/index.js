@@ -4205,6 +4205,11 @@ async function route(request, env) {
 
   /* ----- المسابقات (عام) ----- */
   if (path === '/api/contest' && m === 'GET') { const me = request.headers.get('Authorization') ? await authUser(env, request) : null; return json(await contestPublic(env, me), 200, { 'Cache-Control': 'no-store' }); }
+  /* مسابقة الذكريات شغالة ولا لأ؟ (عام، من غير تسجيل دخول) — عشان زرار المسابقة يظهر على صفحة الرواية */
+  if (path === '/api/mem/on' && m === 'GET') {
+    let on = false; try { const mc = await memConf(env); on = !!mc.on; } catch (e) {}
+    return json({ on }, 200, { 'Cache-Control': 'no-store' });
+  }
   if (path === '/api/wheel/state' && m === 'GET') {
     const me = request.headers.get('Authorization') ? await authUser(env, request) : null;
     return json(await wheelState(env, me, ip, devOf(request)), 200, { 'Cache-Control': 'no-store' });
